@@ -1,0 +1,4 @@
+dotnet --list-sdks
+dotnet nuget list source
+cd $env:TEMP; dotnet new wpf -n BuildCheck -f net10.0 --force; cd BuildCheck; dotnet add package Microsoft.Data.Sqlite; dotnet build; dotnet run
+cd $env:TEMP; dotnet new xunit -n TestCheck -f net10.0 --force; cd TestCheck; dotnet test
