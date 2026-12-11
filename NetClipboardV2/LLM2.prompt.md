@@ -8,8 +8,8 @@ An implementation of this application previously existed on another
 computer. Two different AI coding agents independently examined that
 implementation and produced the following reconstruction specifications:
 
-1. REBUILD_SPEC.claude.md
-2. REBUILD_SPEC.codex.md
+1. REBUILD_SPEC.LLM1.md
+2. REBUILD_SPEC.LLM2.md
 
 Both files are available in the current working directory.
 
@@ -29,9 +29,9 @@ PHASE 1 — UNDERSTAND AND RECONCILE THE SPECIFICATIONS
 - Identify any inconsistencies, contradictions, ambiguities or missing
   requirements between them.
 - Information present in only one specification must still be considered.
-- Use REBUILD_SPEC.codex.md as the primary reference for behavioral
+- Use REBUILD_SPEC.LLM2.md as the primary reference for behavioral
   requirements, edge cases, data compatibility and test expectations.
-- Use REBUILD_SPEC.claude.md as the primary reference for exact XAML
+- Use REBUILD_SPEC.LLM1.md as the primary reference for exact XAML
   layouts, project files, manifest, implementation examples, Win32
   declarations and development pitfalls.
 - Validate the correctness of implementation examples before using them.
@@ -75,7 +75,7 @@ The following requirements are particularly important:
 - Preserve the application's identity, data directory, configuration
   format and single-instance behavior.
 - Carefully implement all development pitfalls documented in
-  REBUILD_SPEC.claude.md.
+  REBUILD_SPEC.LLM1.md.
 - Pay particular attention to Win32 interoperability, memory ownership,
   structure alignment, resource cleanup and error handling.
 

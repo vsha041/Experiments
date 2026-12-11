@@ -3,8 +3,8 @@ implementation in this working directory.
 
 The application was reconstructed from these two specifications:
 
-- REBUILD_SPEC.claude.md
-- REBUILD_SPEC.codex.md
+- REBUILD_SPEC.LLM1.md
+- REBUILD_SPEC.LLM2.md
 
 Read both specifications completely and independently inspect all
 generated source code, project files, XAML layouts and tests.

@@ -1,8 +1,8 @@
 Two specification files in this folder describe the same Windows app, "NetClipboardV2", a small
 Ditto-style clipboard history tool in C# / WPF on .NET 10:
 
-  - REBUILD_SPEC.claude.md
-  - REBUILD_SPEC.codex.md
+  - REBUILD_SPEC.LLM1.md
+  - REBUILD_SPEC.LLM2.md
 
 Rebuild the app and its NUnit test suite from scratch in this folder, using only these two files.
 There is no other source to copy from.
@@ -12,10 +12,10 @@ Read BOTH files completely before you write any code. Then give me a short plan,
 How to use the two specs together
 - They describe the same app and almost always agree. Treat them as one specification.
 - For exact file contents (.csproj files, app.manifest, the 4 XAML layouts) and the code snippets
-  (focus handling, Alt fallback, clipboard write, Ctrl+V sequence), follow REBUILD_SPEC.claude.md.
+  (focus handling, Alt fallback, clipboard write, Ctrl+V sequence), follow REBUILD_SPEC.LLM1.md.
 - For edge-case behaviour, the exact test setups and expected values, the .sln GUIDs and
-  configurations, and the SHA-256 test values, follow REBUILD_SPEC.codex.md.
-- Read the "pitfalls" section in REBUILD_SPEC.claude.md carefully. Each item is a real bug that
+  configurations, and the SHA-256 test values, follow REBUILD_SPEC.LLM2.md.
+- Read the "pitfalls" section in REBUILD_SPEC.LLM1.md carefully. Each item is a real bug that
   happened. Don't "simplify" those parts away.
 - If the specs really conflict, pick the more specific rule, keep going, and list the conflict
   in your final report. Small differences (such as whether to keep the unused SetWinEventHook
@@ -51,7 +51,7 @@ Rules while you work
   write to the HKCU Run key.
 - Don't send synthetic keystrokes or mouse clicks to test the UI. They can land in my other
   windows. I'll do the desktop checks myself, using the manual test plan in
-  REBUILD_SPEC.codex.md.
+  REBUILD_SPEC.LLM2.md.
 - Don't commit to git unless I ask.
 - If something blocks you, or a decision isn't covered by the specs, ask me rather than guess.
 - Prioritize correctness, completeness and fidelity to the specifications

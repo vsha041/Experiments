@@ -45,7 +45,7 @@ NetClipboardV2/
 ├─ .gitignore                         standard `dotnet new gitignore` output (ignores bin/, obj/, .vs/ …)
 ├─ NetClipboardV2.sln                 classic .sln format (not .slnx), 2 projects
 ├─ README.md                          user-facing readme
-├─ REBUILD_SPEC.claude.md             this file
+├─ REBUILD_SPEC.LLM1.md             this file
 ├─ src/NetClipboardV2/
 │  ├─ NetClipboardV2.csproj           WPF app (WinExe)
 │  ├─ NetClipboardV2.cs               ALL C# of the app (~3,000 lines)
