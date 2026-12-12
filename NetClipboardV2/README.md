@@ -26,9 +26,11 @@ It runs as a normal user. Nothing in it needs admin rights.
   used for a number of days (off by default).
 - **Popup on Ctrl + `**: opens next to the text cursor (or the mouse pointer when the app doesn't show
   its cursor), with text previews, image thumbnails and search as you type (simple words or regex).
-- **Paste with formatting**: Enter or double-click.
-- **Paste as plain text**: Shift+Enter, or the **Plain text** button on the row under the mouse or
-  the selected row. Copied files paste as their full paths, one per line. Images have no plain-text option.
+- **Paste as plain text (the default)**: Enter or double-click. Copied files paste as their full paths,
+  one per line. Clips without text, such as images, paste their original content.
+- **Paste the actual text, with formatting**: Shift+Enter, Shift+double-click, or the **Actual Text** button
+  on the row under the mouse or the selected row. The button only appears when it makes a difference: on
+  clips that have text plus formatting, copied files or an image.
 - **Tray icon** with Show history, Settings and Exit; optional **start when you sign in**.
 
 ### Keys in the popup
@@ -37,8 +39,8 @@ It runs as a normal user. Nothing in it needs admin rights.
 |---|---|
 | Type | Search |
 | ↑ ↓ PgUp PgDn | Move through the list |
-| Enter / double-click | Paste with formatting |
-| Shift+Enter / **Plain text** button | Paste as plain text |
+| Enter / double-click | Paste as plain text (images paste as images) |
+| Shift+Enter / Shift+double-click / **Actual Text** button | Paste the actual text, with formatting |
 | Del | Delete the clip |
 | F2 | Give the clip a description (shown instead of its text) |
 | Esc | Clear the search, then close |

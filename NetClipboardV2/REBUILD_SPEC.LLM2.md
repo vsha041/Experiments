@@ -2,9 +2,9 @@
 
 **Assignment for the implementing LLM** — Start in an empty directory. Build a Windows clipboard history application and its NUnit suite using this document alone. Write the implementation yourself. You need no Ditto checkout, previous NetClipboard project, native project binaries, images, existing database, or private package. Use the Windows APIs and public .NET packages specified below.
 
-**Target** — Reproduce NetClipboardV2 version 0.1.0 including the 13 December 2026 shutdown and logging changes. The reference is the working tree based on `5c2d89a` with the updated `NetClipboardV2.cs` (Git blob `325a0b613afa46c3b65e606171a9ed73e6f2c3f1`). These identifiers are for auditing only. Match the project boundaries, public contracts, stored data, interactions and failure behavior described below.
+**Target** — Reproduce NetClipboardV2 version 0.1.0 including the 13 December 2026 changes to shutdown, logging and default paste behavior. The reference is the working tree based on `ab73919` with updated `NetClipboardV2.cs` (Git blob `4f6fa8b067f9d0f135e091972f22187ccbf59bdd`) and `PopupWindow.xaml` (Git blob `1978285003aa8f34bb1a2d480526cada13802fb4`). These identifiers are for auditing only. Match the project boundaries, public contracts, stored data, interactions and failure behavior described below.
 
-**Reference verification** — On Windows with SDK 11.0.101 and Windows Desktop runtime 10.0.16, `dotnet test NetClipboardV2.sln --no-restore` built the updated solution with zero warnings or errors and passed all 45 NUnit cases. These cover core behavior. A separate simulated Windows shutdown was reported to produce the expected log entry and immediate exit. Real restart, tray exit and exception handling require separate checks in section 13.
+**Reference verification** — On Windows with SDK 11.0.101 and Windows Desktop runtime 10.0.16, `dotnet test NetClipboardV2.sln --no-restore` built the updated Debug solution with zero warnings or errors and passed all 47 NUnit cases. These cover core behavior. A separate simulated Windows shutdown was reported to produce the expected log entry and immediate exit. Popup interactions, real restart, tray exit and exception handling require separate checks in section 13.
 
 ## Contents
 
@@ -19,7 +19,7 @@
 9. [History window](#9-history-window)
 10. [Settings, description and tray](#10-settings-description-and-tray)
 11. [Diagnostics and known limits](#11-diagnostics-and-known-limits)
-12. [Recreate the 45 NUnit cases](#12-recreate-the-45-nunit-cases)
+12. [Recreate the 47 NUnit cases](#12-recreate-the-47-nunit-cases)
 13. [Manual acceptance and delivery](#13-manual-acceptance-and-delivery)
 
 ## 1. Deliverables and build
@@ -97,8 +97,8 @@ Keep these handler names in the corresponding partial classes inside `NetClipboa
 | SearchBox | TextChanged → OnSearchChanged |
 | ClipList | PreviewTextInput → OnListTextInput |
 | ListBoxItem style | MouseDoubleClick → OnItemDoubleClick via EventSetter |
-| PlainTextButton | Click → OnPlainTextClick |
-| ItemMenu actions in order | Click → OnMenuPaste, OnMenuPastePlain, OnMenuDescribe, OnMenuDelete |
+| ActualTextButton | Click → OnActualTextClick |
+| ItemMenu actions in order | Click → OnMenuPastePlain, OnMenuPasteActual, OnMenuDescribe, OnMenuDelete |
 | HotkeyBox | PreviewKeyDown → OnHotkeyKeyDown, GotKeyboardFocus → OnHotkeyFocus, LostKeyboardFocus → OnHotkeyBlur |
 | Data folder hyperlink and Save | Click → OnOpenDataFolder and OnSave respectively |
 | Description OK | Click → OnOk |
@@ -125,7 +125,7 @@ dotnet publish src/NetClipboardV2 -c Release -o "$env:LOCALAPPDATA\Programs\NetC
 
 ## 2. Application lifecycle
 
-The app lives in the notification area. The main interaction is **copy in another application → capture after a short delay → open history with Ctrl + grave accent → select → restore the clipboard → optionally send Ctrl+V**. History is local and persists across restarts.
+The app lives in the notification area. Copy in another application, wait briefly for capture, then open history with Ctrl + grave accent. **Enter or double-click pastes plain text by default**, including one full path per line for copied files. For clips without text, these actions paste the original content. **Shift+Enter, Shift+double-click or the Actual Text button** restores all saved formats. The app writes the result to the clipboard and sends Ctrl+V when it has a suitable target. History is local and persists across restarts. The paste default is fixed and adds no setting.
 
 1. Call base startup, then subscribe to `DispatcherUnhandledException`, `AppDomain.CurrentDomain.UnhandledException` and `TaskScheduler.UnobservedTaskException` in that order (section 11). Acquire an initially owned named mutex `Local\NetClipboardV2-SingleInstance`. If it already exists, show an informational OK message titled `NetClipboardV2` saying “NetClipboardV2 is already running. Look for its icon in the notification area.” Dispose the unowned handle, clear it and call `Shutdown()` directly. This second instance exits before logging starts and leaves the first copy alone.
 2. Resolve the data directory from `NETCLIPBOARDV2_DATA_DIR` when its length is positive, otherwise use the current user's LocalApplicationData plus `NetClipboardV2`. No trimming. The override changes files only. The mutex, global hotkey, live clipboard and registry value are shared with an ordinary launch. Create the directory, initialize `log.txt` and log `Starting NetClipboardV2 {assembly version} from {process path}`. Before loading settings, call `SetProcessShutdownParameters(ShutdownLevelDefault, SHUTDOWN_NORETRY)` once to request that Windows end this process without a retry prompt. If it returns false, read `Marshal.GetLastWin32Error()` immediately, log `Couldn't set shutdown parameters (error {code}).` at ERROR level and continue startup.
@@ -162,7 +162,15 @@ In `PresentationFramework.dll` from Windows Desktop 10.0.16, WPF's `WmQueryEndSe
 
 ### Model and format identifiers
 
-Use positional sealed record `ClipFormatData(string Format, byte[] Data)` for a single raw block, public enum `ClipKind` with persisted values Text=0, Files=1, Image=2, Other=3, and readonly record struct `AddResult(long Id, bool IsNew)`. A sealed `ClipSummary` has init-only Id (long), Kind (ClipKind), Text and Description (nullable strings), ImageWidth and ImageHeight (nullable ints), Thumbnail (nullable byte array), CreatedUtc and LastUsedUtc (DateTimeOffset). Its computed Title uses MakeTitle. CanPastePlainText is true exactly when Text is non-null and nonempty, including whitespace.
+Use positional sealed record `ClipFormatData(string Format, byte[] Data)` for a single raw block, public enum `ClipKind` with persisted values Text=0, Files=1, Image=2, Other=3, and readonly record struct `AddResult(long Id, bool IsNew)`. A sealed `ClipSummary` has init-only Id (long), Kind (ClipKind), Text and Description (nullable strings), ImageWidth and ImageHeight (nullable ints), Thumbnail (nullable byte array), CreatedUtc and LastUsedUtc (DateTimeOffset) and HasOtherFormats (bool). Its computed Title uses MakeTitle.
+
+| Summary flag | Meaning |
+|---|---|
+| `CanPastePlainText` | Computed true when Text is non-null and nonempty. File paths and whitespace count. A description alone does not. |
+| `HasOtherFormats` | True when at least one saved format name differs from both `CF_UNICODETEXT` and `CF_TEXT`. Derive this in the summary query in section 4. |
+| `OfferActualText` | Computed true only when both flags above are true. This controls the row button. It never restricts the Shift shortcuts or the Actual Text menu action. |
+
+Use the flags independently of Kind. For example, an image alone has other formats but no text. Text accompanied by a PNG can offer the button even when Kind is Text. A valid file drop qualifies because the summary contains paths and the saved formats include `CF_HDROP`.
 
 `ClipFormatNames.Defaults` is an ordered read-only list of the following string constants. Match names ordinally, including case and spaces. Persist the names exactly, never a session-specific registered number.
 
@@ -245,7 +253,9 @@ Use a sealed `ClipStore(string databasePath, TimeProvider? time = null)` with Ti
 | Format | TEXT NOT NULL |
 | Data | BLOB NOT NULL, raw clipboard block |
 
-Create three nonunique indexes named `IX_Clips_SortOrder` on Clips(SortOrder DESC), `IX_Clips_Hash` on Clips(Hash) and `IX_ClipFormats_ClipId` on ClipFormats(ClipId). There is no uniqueness constraint on hash or format. A summary selects Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc and LastUsedUtc. Keep raw format rows out of the history query.
+Create three nonunique indexes named `IX_Clips_SortOrder` on Clips(SortOrder DESC), `IX_Clips_Hash` on Clips(Hash) and `IX_ClipFormats_ClipId` on ClipFormats(ClipId). There is no uniqueness constraint on hash or format.
+
+Both `GetAll()` and `Get(id)` use the same summary query. Select Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc and LastUsedUtc from Clips, then append a tenth result using a correlated `EXISTS` check. Match ClipFormats.ClipId to the current Clips.Id and require Format to be outside the pair `CF_UNICODETEXT` and `CF_TEXT`. Read the result at zero-based index 9 as an Int64 and set `HasOtherFormats` when nonzero. Check names only, without fetching ClipFormats.Data or issuing a separate query per row. Both text formats together still count as plain text only. This computed result keeps schema version 1 and works with existing history without migration or backfill.
 
 ### Public operations
 
@@ -365,7 +375,9 @@ Build a map from native IDs to the seven names. Start EnumClipboardFormats at ze
 
 ### Writes and promotion
 
-`App.PasteAsync` first checks the clipboard service, then reloads ordered formats from the store by ID. Return without hiding for missing service, missing formats or no derived plain text when requested. Use fresh raw data to derive plain text, never the description or preview. Hide the popup immediately before writing. A normal write restores all formats in saved order. Plain mode writes just CF_UNICODETEXT encoded UTF-16LE with one terminating NUL. Leave the result on the clipboard.
+`PopupWindow.Paste(item, actualText)` returns immediately for a missing item. It requests plain text only when `actualText` is false and `item.CanPastePlainText` is true. Pass that decision as the `plainText` argument to `App.PasteAsync(clip, plainText, target)`. This distinction gives a textless clip its original content on Enter or double-click without a warning.
+
+`App.PasteAsync` first checks the clipboard service, then reloads ordered formats from the store by ID. Plain mode derives text from those fresh bytes via `GetPlainText`, never from the description or preview. Return without hiding if the service or formats are missing, or if an explicitly requested plain write yields null at this stage. Hide the popup immediately before writing. Plain mode writes just CF_UNICODETEXT encoded UTF-16LE with one terminating NUL. Original mode (Actual Text or textless fallback) writes all saved formats in stored order. Leave the result on the clipboard. Neither choice changes the stored format data.
 
 - If opening fails, log the failure, return false, show a warning balloon titled `Couldn't paste` with “Another app is holding the clipboard. Try again.” and skip promotion and sending input.
 - After opening, call EmptyClipboard, resolve each known ID or register an unfamiliar stored name, allocate movable zero-initialized global memory of at least one byte, lock, copy data, unlock and submit via SetClipboardData. On lock failure free the allocation. On failed SetClipboardData free the untransferred handle. Successful submission transfers ownership to Windows. Continue after a failed format.
@@ -438,26 +450,29 @@ Each row is a three-column grid, Auto, remaining width, Auto.
 
 - Left horizontal stack centered vertically. Thumbnail Image bound to Thumbnail, shown for HasThumbnail via BoolToVisibility, maximum 120 × 60, margin 0,0,8,0, Uniform, DownOnly and left aligned. Then a kind badge shown for HasKindLabel, ControlBrush background, corner radius 3, margin 0,0,8,0, padding 5,0 and gray 11-point KindLabel.
 - Center Title is vertically centered, wrapped, CharacterEllipsis, BlockLineHeight 17, maximum height 34.
-- Right `PlainTextButton` says “Plain text”, tooltip “Paste without formatting (Shift+Enter)”, margin 8,0,0,0, padding 7,1, vertically centered and nonfocusable. Initially collapsed. Show when CanPastePlainText and either the row is hovered or the row is selected. Selected and hovered rows may both show buttons.
-- A fresh `ItemMenu` context menu per item (x:Shared false) has `_Paste` (Enter), `Paste as _plain text` (Shift+Enter, enabled by CanPastePlainText), separator, `_Edit description…` (F2) and `_Delete` (Del). Use the clicked row's DataContext for each action. The underscores are access keys.
+- Right `ActualTextButton` says “Actual Text”, tooltip “Paste the original, with its formatting (Shift+Enter)”, margin 8,0,0,0, padding 7,1, vertically centered and nonfocusable. Initially collapsed. Use two MultiDataTriggers. Both require `OfferActualText`. One also requires the ancestor ListBoxItem's IsMouseOver and the other its IsSelected. Either trigger makes the button visible. Selected and hovered rows may both show buttons when eligible.
+- A fresh `ItemMenu` context menu per item (x:Shared false) has `Paste as _plain text` (Enter, enabled by `CanPastePlainText`), `Paste _actual text` (Shift+Enter, always enabled), separator, `_Edit description…` (F2) and `_Delete` (Del). Use the clicked row's DataContext for each action. The underscores are access keys.
 
 ### ClipItem and list state
 
-`ClipItem` is a public sealed wrapper of a ClipSummary and thumbnail-loading delegate. Expose Summary, Id, Title, CanPastePlainText, HasThumbnail, Thumbnail, KindLabel, HasKindLabel and ToolTipText. HasThumbnail means stored bytes are non-null even when decoding fails. KindLabel is `Files` for Files, `Image` for an image lacking thumbnail bytes, `Rich` for Other and empty otherwise. HasKindLabel tracks nonempty labels.
+`ClipItem` is a public sealed wrapper of a ClipSummary and thumbnail-loading delegate. Expose Summary, Id, Title, CanPastePlainText, OfferActualText, HasThumbnail, Thumbnail, KindLabel, HasKindLabel and ToolTipText. Forward both paste flags directly from the summary. HasThumbnail means stored bytes are non-null even when decoding fails. KindLabel is `Files` for Files, `Image` for an image lacking thumbnail bytes, `Rich` for Other and empty otherwise. HasKindLabel tracks nonempty labels.
 
 Decode a thumbnail lazily once per wrapper including null results. The popup additionally caches decoded ImageSource or null by long clip ID across reloads. Reload reads all summaries, drops cached IDs no longer present, recreates wrappers and applies the current filter. Capture, successful description editing and settings application preserve the selected ID where possible. New openings and search changes choose the first result. On an empty list set selected index −1. Otherwise fall back to index 0 if an ID is absent, and scroll selection into view.
 
 ToolTipText starts with Text if non-null, otherwise Title. Truncate that body to 1500 characters plus `…` only if longer. If there is both a nonblank description and non-null Text, prepend the full description and two LF characters. Append two LF characters and `Copied {created} · last used {lastUsed}` with each timestamp converted to local time and formatted using current culture short general format `g`.
 
-Search is synchronous on TextChanged over the complete ordered wrapper list. Replace ItemsSource with matching rows in the original order. A bad regex clears results and displays `Invalid regular expression: {error}`. A successful filter clears any override. Normal status is `{count} clips` when all are visible, otherwise `{count} of {total} clips`, followed by ` · Enter paste · Shift+Enter plain text · Del delete · F2 describe`. Always use “clips”, even for one. A transient message replaces the status until the next update.
+Search is synchronous on TextChanged over the complete ordered wrapper list. Replace ItemsSource with matching rows in the original order. A bad regex clears results and displays `Invalid regular expression: {error}`. This is the only status override. A successful filter clears it. Normal status is `{count} clips` when all are visible, otherwise `{count} of {total} clips`, followed by ` · Enter paste plain text · Shift+Enter actual text · Del delete · F2 describe`. Always use “clips”, even for one.
 
 ### Interaction contract
 
 | Input | Result |
 |---|---|
-| Enter or left double-click | Paste the selection or clicked item respectively. Holding Shift on either requests plain text. Check for the Shift flag even if other modifiers are down. |
-| Plain text button | Select that row and paste plain. Menu actions explicitly choose the requested mode. |
-| Plain request with no usable text | Stay open and display “This clip has no text, so it can't be pasted as plain text.” A missing item is a no-op. |
+| Single left click on the row body | Select the row without pasting. |
+| Enter or left double-click | Use the selected or double-clicked row respectively. Paste plain text when available, otherwise restore the original formats. |
+| Shift+Enter or Shift+left double-click | Restore all original formats. Test the Shift flag even if other modifiers are down. |
+| Actual Text button | Select the button's row and restore all original formats. |
+| Paste as plain text menu item | Request the default action for the clicked row. Disabled when the row has no text, even though pressing Enter still restores that row's original content. |
+| Paste actual text menu item | Restore the clicked row's original formats even when the row button is hidden. |
 | Escape | Clear a nonempty search including spaces. Hide if already empty. |
 | Up/Down while searching | Move by −1/+1, clamp to list bounds, scroll into view and retain search focus. |
 | PageUp/PageDown while searching | As above with page size max(1, integer part of ClipList.ActualHeight / 30). Let the list handle navigation itself when it has focus. |
@@ -524,9 +539,9 @@ Generate the icon in memory. Use a transparent square bitmap of side max(16, Sys
 - Browser and Electron caret reporting varies. Fallback is the mouse. Concurrent apps can hold the default hotkey. A normal user process may fail to send input to an elevated target. Managed Windows policies can prevent startup registration or running a per-user copy.
 - The reference does synchronous clipboard retries, SQLite work, thumbnail generation and filtering on the dispatcher. Rapid updates may be coalesced. Regex timeout applies per field. Large histories or images can delay the UI. Clipboard content can change between restoring a clip and sending the keys. These are compatibility observations, not extra features to implement.
 
-## 12. Recreate the 45 NUnit cases
+## 12. Recreate the 47 NUnit cases
 
-Use namespace `NetClipboardV2.Tests`. Make a public fixture class in each matching file below, with a public test method for each named row. Use NUnit Test on single cases and separate TestCase attributes for the two parameterized methods. There are 40 methods producing **17 + 8 + 12 + 4 + 4 = 45 cases**. Keep the suite deterministic. It requires Windows because of the app project reference, but it never opens the app, uses the system clipboard or edits startup registration. All text escape sequences below describe actual characters, so `\0` denotes a NUL and `\r\n` denotes CRLF.
+Use namespace `NetClipboardV2.Tests`. Make a public fixture class in each matching file below, with a public test method for each named row. Use NUnit Test on single cases and separate TestCase attributes for the two parameterized methods. There are 42 methods producing **18 + 8 + 13 + 4 + 4 = 47 cases**. Keep the suite deterministic. It requires Windows because of the app project reference, but it never opens the app, uses the system clipboard or edits startup registration. All text escape sequences below describe actual characters, so `\0` denotes a NUL and `\r\n` denotes CRLF.
 
 ### TestData.cs
 
@@ -538,7 +553,7 @@ Dib(width, height, bitCount=24, colorsUsed=0, compression=0) returns a byte arra
 
 In this same file add an internal sealed ManualTimeProvider derived from TimeProvider with mutable DateTimeOffset Now initialized from the constructor. GetUtcNow returns Now. Advance(TimeSpan by) adds that interval.
 
-### ClipContentTests.cs — 17 cases
+### ClipContentTests.cs — 18 cases
 
 | Method | Inputs and required assertions |
 |---|---|
@@ -556,6 +571,7 @@ In this same file add an internal sealed ManualTimeProvider derived from TimePro
 | `MakePreview_CollapsesWhitespaceAndTruncates` | **Four cases** — `"  hello \r\n\t world  "` at 50 → `hello world`, `abcdef` at 3 → `abc…`, `abc` at 3 → `abc`, empty at 3 → empty. |
 | `MakeTitle_UsesDescriptionThenKind` | Text “text” with description “my note” → “my note”. Image 20 × 10 → “Image 20 × 10”. `C:\dir\one.txt` → “one.txt”. `C:\a.txt` and `C:\b.txt` joined by CRLF → “2 files: a.txt, b.txt”. |
 | `CanPastePlainText_FalseForImages` | Image without text → false, Text with “x” → true. |
+| `OfferActualText_OnlyForTextWithOtherFormats` | Check three summaries. Kind Text with “x” and HasOtherFormats true → OfferActualText true. Same text with HasOtherFormats false → false. Kind Image with no text and HasOtherFormats true → false. |
 
 ### ClipSearchTests.cs — 8 cases
 
@@ -570,7 +586,7 @@ Use Invoice with Kind Text and Text `Invoice 2026-001 for ACME Ltd`, and Noted w
 | `Regex_MatchesIgnoringCase` | `invoice \d{4}-\d+` constructs successfully and matches Invoice. |
 | `Regex_InvalidPatternReportsErrorAndMatchesNothing` | `([` returns false, nonempty error and a predicate false for Invoice. |
 
-### ClipStoreTests.cs — 12 cases
+### ClipStoreTests.cs — 13 cases
 
 For each SetUp create a new directory under the system temporary path in `NetClipboardV2Tests\<GUID without hyphens>`. Initialize a store using `clips.db` there and a ManualTimeProvider at 2026-01-01 12:00:00 UTC. In TearDown clear all SqliteConnection pools before recursively removing just that test directory. In the table, quoted plain strings represent UnicodeText fixtures.
 
@@ -579,6 +595,7 @@ For each SetUp create a new directory under the system temporary path in `NetCli
 | `Initialize_CanRunTwice` | Initialize a second time. Count remains zero. |
 | `Add_SavesFormatsInOrderAndSummary` | Add RTF `{\rtf1 hi}`, Unicode “hi”, ANSI “hi”. IsNew true. Format names retain order and first block matches original bytes. Summary is Text, “hi”, created at the test clock. |
 | `Add_ImageStoresSizeAndThumbnail` | PNG 800 × 600 with thumbnail bytes [1,2,3] → Image with those dimensions, exact thumbnail and null Text. |
+| `GetAll_ReportsWhetherClipHasOtherFormats` | Add Unicode and ANSI “plain” together, then RTF `{\rtf1 rich}` with Unicode “rich”, then PNG 5 × 5 alone. Index GetAll results by ID. Assert HasOtherFormats is false, true and true in insertion order. Also assert Get(richId) returns HasOtherFormats true. |
 | `Add_NewestIsFirst` | Add “one”, “two” at the same clock time. GetAll IDs are second then first. |
 | `Add_DuplicateMovesExistingToTopWithoutNewRow` | Add “one”, “two”, advance five minutes, add “one” again. Result equals first ID with IsNew false, count 2, first ID at top and LastUsedUtc equals now. |
 | `Add_RejectsEmptyFormats` | Adding an empty collection throws ArgumentException. |
@@ -613,16 +630,19 @@ Set up an isolated temporary file path under `NetClipboardV2Tests\<unique GUID i
 
 Use a disposable Windows test profile with synthetic clipboard content and a fresh data directory. Set `NETCLIPBOARDV2_DATA_DIR` to a unique empty folder before running the executable. The override alone does **not** isolate the user's real clipboard, registry, mutex or global shortcut. An enabled startup value can be refreshed to point at the test executable even without opening Settings. Avoid testing on a real history database because retention is immediate.
 
-The following are additional desktop checks, separate from the 45 automated cases. Record the results and distinguish any checks you could not run.
+The following are additional desktop checks, separate from the 47 automated cases. Record the results and distinguish any checks you could not run.
 
 | Scenario | Steps and expected observation |
 |---|---|
 | Fresh launch and tray exit | With the shortcut free, launch once. Only the tray icon remains and the welcome appears. The folder contains defaults, log and version-1 database. A second instance shows the information dialog and exits. Closing history keeps the first instance running. Choose tray Exit. Expect one `Exiting (Exit chosen from the tray menu).` line, no error dialog, removal of the icon and release of the binding and mutex. Relaunch with the same files and verify no second welcome. |
 | Windows session ending | On a disposable Windows test machine, open history and type in the search box to exercise text input. At the next planned restart, verify Windows does not list NetClipboardV2 as blocking restart and no modal error appears. Inspect the previous session's log before relaunch. Its last message should be `Windows is ending the session (Shutdown); exiting now.` with no shutdown error or separate `Exiting (…)` line. Expect `Logoff` on sign-out. Record any simulated session query separately from a real restart. |
 | Startup and error paths | For a handled startup failure after logging begins, expect `Startup failed` with exception details, the startup error dialog and then `Exiting (startup failed).` A failed shutdown-parameter call alone must log the Win32 error and allow startup to continue. Review the dispatcher guard, both last-resort handlers and hook forwarding against sections 8 and 11. Distinguish code review from runtime checks. |
-| Rich capture and replay | Copy bold text containing non-ASCII characters from a rich editor, wait for capture, then copy another item. From a normal editor use the hotkey and paste the older row. Formatting is available to a compatible receiver. Repeat via Shift+Enter, Shift+double-click and the row button. Plain output contains the original text, the same row is promoted and no extra plain row appears. |
+| Plain text only | Copy text containing only Unicode and/or ANSI formats. Single-click selects without pasting. Hover and selection never show the Actual Text button. Both menu actions are enabled. Enter and Shift+Enter produce the same visible text. |
+| Rich capture and replay | Copy bold non-ASCII text with a plain-text representation from a rich editor or browser. Wait for capture, copy another item, then open history from a rich editor. Enter, double-click and Paste as plain text paste the older row without formatting. Reopen and verify Shift+Enter, Shift+double-click, Actual Text and Paste actual text preserve formatting. Each paste promotes the same row without creating a plain duplicate. |
+| Actual Text visibility | Check an eligible row while selected, while hovered and while neither. Hovering a second eligible row can show both buttons. Clicking its button pastes that row's original content. Check a mixed text-plus-PNG clip as well as RTF or HTML. The tooltip and status line must match section 9. |
 | Clipboard-only behavior | Use tray history to choose a clip. Clipboard changes and row moves up without injected paste. Repeat from the desktop and with a target closed or minimized before delivery where possible. No minimized target is restored. Verify manual Ctrl+V still works. |
-| Files and pictures | Copy two test files with spaces in paths. Inspect names, full-path search, normal file replay and plain CRLF paths. Copy a real bitmap or PNG. Verify thumbnail scaling, dimensions, absence of the plain button on an image without text, disabled plain menu and feedback on Shift+Enter. |
+| Copied files | Copy two test files with spaces in their paths. Check displayed names and full-path search. Enter or double-click in a text editor gives full paths separated by CRLF. Use Shift+Enter or the visible Actual Text button with a disposable Explorer destination to paste the files themselves. |
+| Pictures and other textless clips | Copy a bitmap or PNG without text. Check thumbnail scaling and dimensions. Even on hover or selection the button stays hidden. The plain menu item is disabled. Enter, double-click, their Shift variants and Paste actual text all restore the image without a warning. Check the same fallback for RTF or HTML without a text representation. |
 | Format and identity checks | With a controlled clipboard producer, provide identical raw blocks in reversed order, then change one byte. Reversal promotes the old row and retains its original format order. Changed data creates a distinct row. Account for synthesized formats and padding when comparing real clipboard snapshots. Check the hash examples in section 3 separately. |
 | Opt-out and contention | Using synthetic data, exercise each marker in section 7, including a zero and nonzero history flag. Verify excluded content creates no rows. Hold the clipboard through the retry interval, release it and copy again. The app logs exhaustion and accepts a later update. A blocked paste warns and does not promote. |
 | Search and selection | Check literal all-word matching across text and description, case-insensitivity, regex error and recovery, count display, page navigation, typing from the list, two-stage Esc, Delete in a nonempty search versus Delete on a row, and selection preservation during a new capture. |

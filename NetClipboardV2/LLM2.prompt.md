@@ -71,6 +71,15 @@ The following requirements are particularly important:
   settings window and description window.
 - Preserve the specified window activation, focus handling, clipboard
   restoration and paste-target behavior.
+- Make plain text the default for Enter and double-click. Paste copied
+  files as full paths, one per line. If a clip has no text, restore its
+  original formats without a warning.
+- Restore all saved formats with Shift+Enter, Shift+double-click or
+  Actual Text. For copied files this restores the file drop.
+- Show the Actual Text button only on hovered or selected rows with
+  both nonempty text and at least one format other than CF_UNICODETEXT
+  or CF_TEXT. Derive HasOtherFormats from saved format names in both
+  GetAll and Get. Keep schema version 1 and add no paste setting.
 - Implement startup registration without requiring administrator rights.
 - Preserve the application's identity, data directory, configuration
   format and single-instance behavior.
@@ -95,7 +104,10 @@ PHASE 4 — BUILD AND TEST
 
 - Recreate the complete NUnit test project described in the
   specifications.
-- Implement all 45 original test cases with their expected assertions.
+- Recreate all 47 NUnit cases (42 test methods) with the assertions
+  in section 12 of REBUILD_SPEC.LLM2.md. Include both
+  OfferActualText_OnlyForTextWithOtherFormats and
+  GetAll_ReportsWhetherClipHasOtherFormats.
 - Run dotnet restore.
 - Run dotnet build.
 - Run dotnet test.

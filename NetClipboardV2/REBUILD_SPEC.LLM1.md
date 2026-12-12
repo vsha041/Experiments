@@ -17,8 +17,9 @@ A small clipboard-history tool for Windows, a basic take on the open-source clip
 - It runs in the background with a notification-area (tray) icon and **no main window**.
 - It saves everything copied to the Windows clipboard (7 formats, raw bytes) in a local SQLite database.
 - **Ctrl + `** (backtick) opens a popup list of earlier clips near the text cursor. You search, then paste
-  a clip **with formatting** (Enter or double-click) or **as plain text** (Shift+Enter or a per-row
-  "Plain text" button) straight into the app you were using.
+  a clip **as plain text** by default (Enter or double-click) or **as the actual text, with its formatting**
+  (Shift+Enter, Shift+double-click or a per-row "Actual Text" button) straight into the app you were using.
+  Clips without text (images) always paste their original content.
 - It runs as a normal user. **Nothing may need admin rights** (the target PC has no admin access).
 - It is local only: no network, no telemetry, no login.
 
@@ -368,10 +369,8 @@ fallback would open the window's system menu.
 - Invalid regex: show no items, and the status text `Invalid regular expression: {error}`.
 - Selection after filtering: keep the requested id if it is still visible, else index 0 (or none if the list
   is empty). Scroll the selected item into view.
-- Status text: `{n} clips` (or `{n} of {total} clips` when filtered) + ` · Enter paste · Shift+Enter plain text
-  · Del delete · F2 describe`, unless a message is set.
-- `ShowMessage(msg)` sets the message, updates the status, then clears the message field (the text stays on
-  screen until the next update).
+- Status text: `{n} clips` (or `{n} of {total} clips` when filtered) + ` · Enter paste plain text · Shift+Enter
+  actual text · Del delete · F2 describe`, unless a message is set (the only message is the invalid-regex one).
 - `RefreshIfVisible()` reloads with the selection kept (called after a capture, settings change or
   description change).
 
@@ -379,7 +378,7 @@ fallback would open the window's system menu.
 
 | Key | Action |
 |---|---|
-| Enter | Paste the selected clip; plain text if Shift is held |
+| Enter | Paste the selected clip as plain text; the actual text (original, with formatting) if Shift is held |
 | Esc | Clear the search if it has text, else hide |
 | Down / Up | When the search box has focus: move the selection by ±1 |
 | PgDn / PgUp | When the search box has focus: move by ±`max(1, ListActualHeight / 30)` |
@@ -392,15 +391,17 @@ All the above set `e.Handled = true` when they act. Selection moves clamp to `[0
 control characters; focus the search box; `SelectedText = e.Text`; caret to the end; handled).
 
 **Mouse:**
-- Double-click (left button) on a row → paste (plain if Shift is held).
-- "Plain text" button on the row → select that row, paste as plain text. The button has `Focusable=False` and is
-  visible only when the clip can be pasted as plain text **and** the row is hovered **or** selected.
-- Right-click menu on rows: *Paste* (Enter), *Paste as plain text* (Shift+Enter, disabled when not possible),
-  separator, *Edit description…* (F2), *Delete* (Del).
+- A single click only selects a row; it never pastes.
+- Double-click (left button) on a row → paste as plain text (the actual text if Shift is held).
+- "Actual Text" button on the row → select that row, paste the actual text (original, with formatting). The
+  button has `Focusable=False` and is visible only when `OfferActualText` is true (the clip has text **and**
+  other formats, so the result differs from the default) **and** the row is hovered **or** selected.
+- Right-click menu on rows: *Paste as plain text* (Enter, disabled when the clip has no text), *Paste actual
+  text* (Shift+Enter), separator, *Edit description…* (F2), *Delete* (Del).
 
-**Paste from the popup (`PopupWindow.Paste(item, plainText)`):** if `plainText` and the clip can't be pasted as
-plain text → `ShowMessage("This clip has no text, so it can't be pasted as plain text.")` and stop. Else
-`await App.PasteAsync(item.Summary, plainText, target)`.
+**Paste from the popup (`PopupWindow.Paste(item, actualText)`):** `plainText = !actualText &&
+item.CanPastePlainText`, then `await App.PasteAsync(item.Summary, plainText, target)`. So the default is plain
+text, and a clip without text (an image) falls back to pasting its original content; nothing is ever blocked.
 
 **Delete:** remember the selected index, delete from the store, remove from the in-memory list, re-filter, then
 select `min(index, count-1)` and scroll to it. **No confirmation.**
@@ -673,6 +674,8 @@ public sealed class ClipSummary
     public DateTimeOffset CreatedUtc { get; init; }
     public DateTimeOffset LastUsedUtc { get; init; }
     public bool CanPastePlainText => !string.IsNullOrEmpty(Text);
+    public bool HasOtherFormats { get; init; }   // any format besides CF_UNICODETEXT / CF_TEXT (RTF, HTML, files, image)
+    public bool OfferActualText => CanPastePlainText && HasOtherFormats;   // "Actual Text" differs from the default
     public string Title => ClipContent.MakeTitle(this);
 }
 ```
@@ -795,9 +798,11 @@ and `now`. In one transaction:
   Insert each format **in the given order** into ClipFormats (ClipId, Format, Data). Commit and return
   `(id, IsNew: true)`.
 
-**`GetAll()`**: `SELECT Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc, LastUsedUtc
+**`GetAll()`**: `SELECT Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc, LastUsedUtc,
+EXISTS(SELECT 1 FROM ClipFormats f WHERE f.ClipId = Clips.Id AND f.Format NOT IN ('CF_UNICODETEXT', 'CF_TEXT'))
 FROM Clips ORDER BY SortOrder DESC` → `ClipSummary` list (nullable columns become null; times via
-`DateTimeOffset.FromUnixTimeMilliseconds`).
+`DateTimeOffset.FromUnixTimeMilliseconds`; the last column → `HasOtherFormats = value != 0`). The `EXISTS`
+reads only format names, never the data, and needs no schema change.
 **`Get(id)`**: same select `WHERE Id = $id`, first or null.
 **`GetFormats(id)`**: `SELECT Format, Data FROM ClipFormats WHERE ClipId = $id ORDER BY Id` (original clipboard
 order).
@@ -959,7 +964,7 @@ shows as **"Ctrl + `"** on a US layout.
 ### 8.1 `ClipItem` (public sealed; the row view-model)
 
 Constructor `(ClipSummary summary, Func<ClipSummary, ImageSource?> loadThumbnail)`.
-Properties: `Summary`, `Id`, `Title`, `CanPastePlainText`, `HasThumbnail` (`summary.Thumbnail != null`),
+Properties: `Summary`, `Id`, `Title`, `CanPastePlainText`, `OfferActualText`, `HasThumbnail` (`summary.Thumbnail != null`),
 `KindLabel` (`Files` → "Files"; `Image` without a thumbnail → "Image"; `Other` → "Rich"; else ""), `HasKindLabel`,
 `Thumbnail` (lazy: calls `loadThumbnail` once and caches the result, even null), and `ToolTipText`:
 ```
@@ -981,7 +986,7 @@ return $"{body}\n\nCopied {CreatedUtc.LocalDateTime:g} · last used {LastUsedUtc
 </Application>
 ```
 
-### 8.3 `PopupWindow.xaml` (reproduce exactly; the triggers implement the "Plain text" button rule)
+### 8.3 `PopupWindow.xaml` (reproduce exactly; the triggers implement the "Actual Text" button rule)
 
 ```xml
 <Window x:Class="NetClipboardV2.Views.PopupWindow"
@@ -998,9 +1003,9 @@ return $"{body}\n\nCopied {CreatedUtc.LocalDateTime:g} · last used {LastUsedUtc
 
     <Window.Resources>
         <ContextMenu x:Key="ItemMenu" x:Shared="False">
-            <MenuItem Header="_Paste" InputGestureText="Enter" Click="OnMenuPaste" />
-            <MenuItem Header="Paste as _plain text" InputGestureText="Shift+Enter" Click="OnMenuPastePlain"
+            <MenuItem Header="Paste as _plain text" InputGestureText="Enter" Click="OnMenuPastePlain"
                       IsEnabled="{Binding CanPastePlainText}" />
+            <MenuItem Header="Paste _actual text" InputGestureText="Shift+Enter" Click="OnMenuPasteActual" />
             <Separator />
             <MenuItem Header="_Edit description…" InputGestureText="F2" Click="OnMenuDescribe" />
             <MenuItem Header="_Delete" InputGestureText="Del" Click="OnMenuDelete" />
@@ -1077,26 +1082,26 @@ return $"{body}\n\nCopied {CreatedUtc.LocalDateTime:g} · last used {LastUsedUtc
                                    TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                    LineHeight="17" LineStackingStrategy="BlockLineHeight" MaxHeight="34" />
 
-                        <Button x:Name="PlainTextButton" Grid.Column="2" Margin="8,0,0,0" Padding="7,1"
+                        <Button x:Name="ActualTextButton" Grid.Column="2" Margin="8,0,0,0" Padding="7,1"
                                 VerticalAlignment="Center" Focusable="False" Visibility="Collapsed"
-                                Content="Plain text" ToolTip="Paste without formatting (Shift+Enter)"
-                                Click="OnPlainTextClick" />
+                                Content="Actual Text" ToolTip="Paste the original, with its formatting (Shift+Enter)"
+                                Click="OnActualTextClick" />
                     </Grid>
 
                     <DataTemplate.Triggers>
                         <MultiDataTrigger>
                             <MultiDataTrigger.Conditions>
-                                <Condition Binding="{Binding CanPastePlainText}" Value="True" />
+                                <Condition Binding="{Binding OfferActualText}" Value="True" />
                                 <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True" />
                             </MultiDataTrigger.Conditions>
-                            <Setter TargetName="PlainTextButton" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="ActualTextButton" Property="Visibility" Value="Visible" />
                         </MultiDataTrigger>
                         <MultiDataTrigger>
                             <MultiDataTrigger.Conditions>
-                                <Condition Binding="{Binding CanPastePlainText}" Value="True" />
+                                <Condition Binding="{Binding OfferActualText}" Value="True" />
                                 <Condition Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True" />
                             </MultiDataTrigger.Conditions>
-                            <Setter TargetName="PlainTextButton" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="ActualTextButton" Property="Visibility" Value="Visible" />
                         </MultiDataTrigger>
                     </DataTemplate.Triggers>
                 </DataTemplate>
@@ -1111,8 +1116,8 @@ return $"{body}\n\nCopied {CreatedUtc.LocalDateTime:g} · last used {LastUsedUtc
 ```
 Code-behind (`public partial class PopupWindow : Window`) has an `internal PopupWindow(App app)` constructor and
 the handlers named in the XAML: `OnPreviewKeyDown`, `OnDeactivated`, `OnClosing`, `OnSearchChanged` (→ re-filter
-with no kept selection), `OnListTextInput`, `OnItemDoubleClick`, `OnPlainTextClick`, `OnMenuPaste`,
-`OnMenuPastePlain`, `OnMenuDescribe`, `OnMenuDelete` (menu handlers take the item from
+with no kept selection), `OnListTextInput`, `OnItemDoubleClick`, `OnActualTextClick`, `OnMenuPastePlain`,
+`OnMenuPasteActual`, `OnMenuDescribe`, `OnMenuDelete` (menu handlers take the item from
 `((FrameworkElement)sender).DataContext as ClipItem`). Its `Handle` property is
 `new WindowInteropHelper(this).EnsureHandle()`.
 
@@ -1213,7 +1218,7 @@ focuses the box and selects all), `public string Description => DescriptionBox.T
 
 ## 9. Tests (NUnit 4, constraint model `Assert.That`)
 
-Namespace `NetClipboardV2.Tests`; `using NetClipboardV2.Core;`. Run with `dotnet test`. **45 tests** in total
+Namespace `NetClipboardV2.Tests`; `using NetClipboardV2.Core;`. Run with `dotnet test`. **47 tests** in total
 (`[TestCase]` rows count separately).
 
 ### 9.1 `TestData.cs` helpers
@@ -1261,6 +1266,8 @@ internal sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
   `C:\dir\one.txt` → "one.txt"; two files → "2 files: a.txt, b.txt".
 - `CanPastePlainText_FalseForImages`: `new ClipSummary { Kind = Image }` → false; `new ClipSummary { Kind = Text,
   Text = "x" }` → true.
+- `OfferActualText_OnlyForTextWithOtherFormats`: Text "x" + `HasOtherFormats = true` → true; Text "x" +
+  `HasOtherFormats = false` → false; Image (no text) + `HasOtherFormats = true` → false.
 
 **DibConverterTests**
 - `ToBmpFile_24Bit_PixelsStartAfterHeaders`: 'B','M', size = length, offset = 54, payload = the DIB.
@@ -1276,6 +1283,8 @@ because pooled connections lock the file.)
   bytes; kind Text; text "hi"; CreatedUtc = the clock.
 - `Add_ImageStoresSizeAndThumbnail`: Png(800,600) with thumbnail `{1,2,3}` → kind Image, size, thumbnail, null
   text.
+- `GetAll_ReportsWhetherClipHasOtherFormats`: add [UnicodeText("plain"), AnsiText("plain")], [Rtf(@"{\rtf1 rich}"),
+  UnicodeText("rich")] and [Png(5,5)] → `HasOtherFormats` is false, true, true (also true via `Get(rich)`).
 - `Add_NewestIsFirst`: add UnicodeText("one") then UnicodeText("two") at the same clock time → `GetAll()` ids are
   [second, first] (order comes from SortOrder, not the timestamp).
 - `Add_DuplicateMovesExistingToTopWithoutNewRow`: after 5 minutes the same content again →
@@ -1391,12 +1400,14 @@ Data lives in `%LOCALAPPDATA%\NetClipboardV2\` (`clips.db`, `settings.json`, `lo
 
 ## 12. Acceptance checklist
 
-- [ ] `dotnet build` gives 0 warnings and 0 errors; `dotnet test` passes 45 tests.
+- [ ] `dotnet build` gives 0 warnings and 0 errors; `dotnet test` passes 47 tests.
 - [ ] Copying text, rich text (Word or Outlook), files (Explorer) and images (browser or Snipping Tool) creates
       clips; copying the same thing again moves it to the top without a new row.
-- [ ] Ctrl+` over Notepad opens a focused popup (blue title bar) at the caret; typing filters; Enter pastes
-      with formatting; Shift+Enter or the Plain text button pastes unformatted text; file clips paste their
-      paths one per line; image rows show thumbnails and have no Plain text button.
+- [ ] Ctrl+` over Notepad opens a focused popup (blue title bar) at the caret; typing filters; Enter or
+      double-click pastes plain text (file clips paste their paths one per line); Shift+Enter, Shift+double-click
+      or the Actual Text button pastes the original with formatting; the Actual Text button appears only on
+      rows with text plus formatting, files or an image; image rows show thumbnails, have no Actual Text button,
+      and Enter pastes the image itself.
 - [ ] Clicking anywhere outside closes the popup; Esc clears the search, then closes; Ctrl+` toggles.
 - [ ] Opened from the tray: Enter only puts the clip on the clipboard; nothing is restored or pasted.
 - [ ] Del deletes, F2 sets a description that replaces the title, and the right-click menu works.

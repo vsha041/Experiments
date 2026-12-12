@@ -119,4 +119,18 @@ public class ClipContentTests
         Assert.That(new ClipSummary { Kind = ClipKind.Image }.CanPastePlainText, Is.False);
         Assert.That(new ClipSummary { Kind = ClipKind.Text, Text = "x" }.CanPastePlainText, Is.True);
     }
+
+    [Test]
+    public void OfferActualText_OnlyForTextWithOtherFormats()
+    {
+        Assert.Multiple(() =>
+        {
+            // Text plus formatting, files or an image: "Actual Text" pastes something different.
+            Assert.That(new ClipSummary { Kind = ClipKind.Text, Text = "x", HasOtherFormats = true }.OfferActualText, Is.True);
+            // Plain text only: the default paste is already the original.
+            Assert.That(new ClipSummary { Kind = ClipKind.Text, Text = "x", HasOtherFormats = false }.OfferActualText, Is.False);
+            // No text (an image): the default paste already pastes the original.
+            Assert.That(new ClipSummary { Kind = ClipKind.Image, HasOtherFormats = true }.OfferActualText, Is.False);
+        });
+    }
 }

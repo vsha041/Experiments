@@ -71,6 +71,23 @@ public class ClipStoreTests
     }
 
     [Test]
+    public void GetAll_ReportsWhetherClipHasOtherFormats()
+    {
+        var plain = _store.Add([TestData.UnicodeText("plain"), TestData.AnsiText("plain")]).Id;
+        var rich = _store.Add([TestData.Rtf(@"{\rtf1 rich}"), TestData.UnicodeText("rich")]).Id;
+        var image = _store.Add([TestData.Png(5, 5)]).Id;
+
+        var clips = _store.GetAll().ToDictionary(c => c.Id);
+        Assert.Multiple(() =>
+        {
+            Assert.That(clips[plain].HasOtherFormats, Is.False);
+            Assert.That(clips[rich].HasOtherFormats, Is.True);
+            Assert.That(clips[image].HasOtherFormats, Is.True);
+            Assert.That(_store.Get(rich)!.HasOtherFormats, Is.True);
+        });
+    }
+
+    [Test]
     public void Add_NewestIsFirst()
     {
         var first = _store.Add([TestData.UnicodeText("one")]).Id;

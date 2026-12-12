@@ -79,6 +79,15 @@ namespace NetClipboardV2.Core
         /// <summary>True when the clip can be pasted as unformatted text (it has text or file paths).</summary>
         public bool CanPastePlainText => !string.IsNullOrEmpty(Text);
 
+        /// <summary>True when the clip has formats besides plain text: RTF, HTML, copied files or an image.</summary>
+        public bool HasOtherFormats { get; init; }
+
+        /// <summary>
+        /// True when "Actual Text" pastes something different from the default plain-text paste: the clip has
+        /// text and also formatting, files or an image. (Clips without text already paste their original by default.)
+        /// </summary>
+        public bool OfferActualText => CanPastePlainText && HasOtherFormats;
+
         /// <summary>The one-line title shown in the list.</summary>
         public string Title => ClipContent.MakeTitle(this);
     }
@@ -585,8 +594,11 @@ namespace NetClipboardV2.Core
             return Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM Clips"));
         }
 
+        // The last column says whether the clip has any format besides plain text (names only, no data is read).
         private const string SelectSummary =
-            "SELECT Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc, LastUsedUtc FROM Clips";
+            "SELECT Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc, LastUsedUtc, "
+            + "EXISTS(SELECT 1 FROM ClipFormats f WHERE f.ClipId = Clips.Id AND f.Format NOT IN ('"
+            + ClipFormatNames.UnicodeText + "', '" + ClipFormatNames.Text + "')) FROM Clips";
 
         private static List<ClipSummary> ReadSummaries(SqliteCommand command)
         {
@@ -605,6 +617,7 @@ namespace NetClipboardV2.Core
                     Thumbnail = reader.IsDBNull(6) ? null : (byte[])reader.GetValue(6),
                     CreatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)),
                     LastUsedUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8)),
+                    HasOtherFormats = reader.GetInt64(9) != 0,
                 });
             }
 
@@ -2047,6 +2060,9 @@ namespace NetClipboardV2.Views
         public long Id => summary.Id;
         public string Title => summary.Title;
         public bool CanPastePlainText => summary.CanPastePlainText;
+
+        /// <summary>Shows the row's "Actual Text" button: only when it pastes something different from the default.</summary>
+        public bool OfferActualText => summary.OfferActualText;
         public bool HasThumbnail => summary.Thumbnail is not null;
 
         /// <summary>A short label for clips that aren't plain text, e.g. "Files".</summary>
@@ -2110,12 +2126,13 @@ namespace NetClipboardV2.Views
     using static NetClipboardV2.Interop.NativeMethods;
 
     /// <summary>
-    /// The clipboard history window opened with the hotkey. Enter pastes the selected clip with its formatting;
-    /// Shift+Enter or the row's "Plain text" button pastes it without formatting.
+    /// The clipboard history window opened with the hotkey. Enter or double-click pastes the selected clip as
+    /// plain text (clips without text, such as images, paste their original content instead). Shift+Enter,
+    /// Shift+double-click or the row's "Actual Text" button pastes the original, with its formatting.
     /// </summary>
     public partial class PopupWindow : Window
     {
-        private const string KeyHelp = "Enter paste · Shift+Enter plain text · Del delete · F2 describe";
+        private const string KeyHelp = "Enter paste plain text · Shift+Enter actual text · Del delete · F2 describe";
 
         private readonly App _app;
         private readonly Dictionary<long, ImageSource?> _thumbnails = [];
@@ -2306,26 +2323,18 @@ namespace NetClipboardV2.Views
             StatusText.Text = _message ?? $"{counts} · {KeyHelp}";
         }
 
-        private void ShowMessage(string message)
-        {
-            _message = message;
-            UpdateStatus();
-            _message = null;
-        }
-
-        private async void Paste(ClipItem? item, bool plainText)
+        /// <summary>
+        /// Pastes as plain text by default, or the original content (with formatting) when
+        /// <paramref name="actualText"/> is true. A clip without text (an image) always pastes its original.
+        /// </summary>
+        private async void Paste(ClipItem? item, bool actualText)
         {
             if (item is null)
             {
                 return;
             }
 
-            if (plainText && !item.CanPastePlainText)
-            {
-                ShowMessage("This clip has no text, so it can't be pasted as plain text.");
-                return;
-            }
-
+            var plainText = !actualText && item.CanPastePlainText;
             await _app.PasteAsync(item.Summary, plainText, _target);
         }
 
@@ -2393,7 +2402,7 @@ namespace NetClipboardV2.Views
             switch (e.Key)
             {
                 case Key.Enter:
-                    Paste(Selected, plainText: Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+                    Paste(Selected, actualText: Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
                     e.Handled = true;
                     break;
                 case Key.Escape:
@@ -2455,23 +2464,23 @@ namespace NetClipboardV2.Views
         {
             if (e.ChangedButton == MouseButton.Left && sender is ListBoxItem { DataContext: ClipItem item })
             {
-                Paste(item, plainText: Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+                Paste(item, actualText: Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
                 e.Handled = true;
             }
         }
 
-        private void OnPlainTextClick(object sender, RoutedEventArgs e)
+        private void OnActualTextClick(object sender, RoutedEventArgs e)
         {
             if (sender is FrameworkElement { DataContext: ClipItem item })
             {
                 ClipList.SelectedItem = item;
-                Paste(item, plainText: true);
+                Paste(item, actualText: true);
             }
         }
 
-        private void OnMenuPaste(object sender, RoutedEventArgs e) => Paste(ItemOf(sender), plainText: false);
+        private void OnMenuPastePlain(object sender, RoutedEventArgs e) => Paste(ItemOf(sender), actualText: false);
 
-        private void OnMenuPastePlain(object sender, RoutedEventArgs e) => Paste(ItemOf(sender), plainText: true);
+        private void OnMenuPasteActual(object sender, RoutedEventArgs e) => Paste(ItemOf(sender), actualText: true);
 
         private void OnMenuDescribe(object sender, RoutedEventArgs e) => EditDescription(ItemOf(sender));
 

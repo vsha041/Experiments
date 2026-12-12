@@ -12,9 +12,9 @@
 
     <Window.Resources>
         <ContextMenu x:Key="ItemMenu" x:Shared="False">
-            <MenuItem Header="_Paste" InputGestureText="Enter" Click="OnMenuPaste" />
-            <MenuItem Header="Paste as _plain text" InputGestureText="Shift+Enter" Click="OnMenuPastePlain"
+            <MenuItem Header="Paste as _plain text" InputGestureText="Enter" Click="OnMenuPastePlain"
                       IsEnabled="{Binding CanPastePlainText}" />
+            <MenuItem Header="Paste _actual text" InputGestureText="Shift+Enter" Click="OnMenuPasteActual" />
             <Separator />
             <MenuItem Header="_Edit description…" InputGestureText="F2" Click="OnMenuDescribe" />
             <MenuItem Header="_Delete" InputGestureText="Del" Click="OnMenuDelete" />
@@ -91,26 +91,26 @@
                                    TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                    LineHeight="17" LineStackingStrategy="BlockLineHeight" MaxHeight="34" />
 
-                        <Button x:Name="PlainTextButton" Grid.Column="2" Margin="8,0,0,0" Padding="7,1"
+                        <Button x:Name="ActualTextButton" Grid.Column="2" Margin="8,0,0,0" Padding="7,1"
                                 VerticalAlignment="Center" Focusable="False" Visibility="Collapsed"
-                                Content="Plain text" ToolTip="Paste without formatting (Shift+Enter)"
-                                Click="OnPlainTextClick" />
+                                Content="Actual Text" ToolTip="Paste the original, with its formatting (Shift+Enter)"
+                                Click="OnActualTextClick" />
                     </Grid>
 
                     <DataTemplate.Triggers>
                         <MultiDataTrigger>
                             <MultiDataTrigger.Conditions>
-                                <Condition Binding="{Binding CanPastePlainText}" Value="True" />
+                                <Condition Binding="{Binding OfferActualText}" Value="True" />
                                 <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True" />
                             </MultiDataTrigger.Conditions>
-                            <Setter TargetName="PlainTextButton" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="ActualTextButton" Property="Visibility" Value="Visible" />
                         </MultiDataTrigger>
                         <MultiDataTrigger>
                             <MultiDataTrigger.Conditions>
-                                <Condition Binding="{Binding CanPastePlainText}" Value="True" />
+                                <Condition Binding="{Binding OfferActualText}" Value="True" />
                                 <Condition Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True" />
                             </MultiDataTrigger.Conditions>
-                            <Setter TargetName="PlainTextButton" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="ActualTextButton" Property="Visibility" Value="Visible" />
                         </MultiDataTrigger>
                     </DataTemplate.Triggers>
                 </DataTemplate>
