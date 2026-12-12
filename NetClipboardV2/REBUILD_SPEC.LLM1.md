@@ -213,14 +213,31 @@ The implicit usings in this WPF project are exactly (from the generated `GlobalU
 
 ### 5.1 Startup
 
-1. Register a dispatcher unhandled-exception handler (log, show a MessageBox with the message and the log
-   path, mark it handled so the app keeps running).
+1. Register a dispatcher unhandled-exception handler: log `Unexpected error` with the exception and mark it
+   handled. If `IsExiting` is true, stop there: **never show a dialog while exiting** (pitfall P14). Otherwise
+   show the MessageBox *"Something went wrong:\n\n{message}\n\nDetails are in {data folder}\log.txt"*
+   (title `NetClipboardV2`, Error icon) so the app keeps running.
+   Also register last-resort logging for errors that never reach that handler:
+   ```csharp
+   AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+       Log.Error($"Fatal error (the app is {(args.IsTerminating ? "closing" : "continuing")})",
+           args.ExceptionObject as Exception ?? new Exception(args.ExceptionObject?.ToString()));
+   TaskScheduler.UnobservedTaskException += (_, args) =>
+   {
+       Log.Error("Unobserved error in a background task", args.Exception);
+       args.SetObserved();
+   };
+   ```
+   (Before the log is initialised in step 4, these log nothing, like every other log call.)
 2. Single instance: `new Mutex(initiallyOwned: true, @"Local\NetClipboardV2-SingleInstance", out createdNew)`.
    If another instance exists, show the MessageBox *"NetClipboardV2 is already running. Look for its icon in
    the notification area."* (Information), dispose the mutex and shut down.
 3. Data folder: environment variable `NETCLIPBOARDV2_DATA_DIR` if it is set and non-empty, else
    `%LOCALAPPDATA%\NetClipboardV2`. Create it.
 4. Start the log (`log.txt` in the data folder). Log `Starting NetClipboardV2 {assembly version} from {process path}`.
+   Then call `SetProcessShutdownParameters(0x280, SHUTDOWN_NORETRY = 0x1)` (default shutdown order; tells Windows
+   to end this background app at restart/shutdown without a "this app is preventing restart" prompt). On
+   failure, log `Couldn't set shutdown parameters (error {win32 error}).` and continue. See §5.13 and pitfall P14.
 5. Settings: `settings.json` in the data folder. First run means the file doesn't exist; then save the defaults.
 6. Database: `clips.db` in the data folder. `Initialize()`, then apply retention.
 7. Create the hidden message window (clipboard listener + hotkey), the clipboard accessor, the popup (and
@@ -520,7 +537,9 @@ setting.
   `WM_MBUTTONDOWN 0x0207`, `WM_XBUTTONDOWN 0x020B`: read `MSLLHOOKSTRUCT` from `lParam`;
   `root = GetAncestor(WindowFromPoint(info.pt), GA_ROOT = 2)`; if the root's process id ≠ this process id →
   `dispatcher.BeginInvoke(onOutsideClick)`. Always return `CallNextHookEx(...)` (the click still reaches the
-  clicked app). Keep the callback fast.
+  clicked app). Keep the callback fast. Wrap everything before `CallNextHookEx` in `try`/`catch (Exception)`
+  that logs `Error in the outside-click watcher` and still calls `CallNextHookEx`: Windows calls this function
+  directly, so an exception escaping it would crash the app with no log entry.
 - Clicks on the popup, its context menu, tooltips or dialogs belong to this process, so they are ignored.
 
 ### 5.9 Tray icon
@@ -592,9 +611,31 @@ n > 0; catch `SqliteException` and log it.
 
 ### 5.13 Exit
 
-Tray **Exit**: set `IsExiting = true`, run cleanup, `Shutdown()`. `OnExit` also runs cleanup (it must be safe to
+`ExitApp(string reason)` is used by tray **Exit** (reason `Exit chosen from the tray menu`) and by a failed
+start (reason `startup failed`): log `Exiting ({reason}).`, set `IsExiting = true`, run cleanup, `Shutdown()`, so
+every session in the log has a clear end line. `OnExit` also runs cleanup (it must be safe to
 run twice): stop both timers; dispose the tray (null it); dispose the message window (unregister the hotkey,
 remove the clipboard listener; null it); release and dispose the mutex (null it).
+
+**Windows restart, shutdown or sign-out:** override `Application.OnSessionEnding(SessionEndingCancelEventArgs e)`
+(WPF raises it while handling `WM_QUERYENDSESSION`). Never cancel. Exit at once, silently:
+```csharp
+protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+{
+    Log.Info($"Windows is ending the session ({e.ReasonSessionEnding}); exiting now.");
+    IsExiting = true;
+    _captureTimer.Stop();
+    _retentionTimer.Stop();
+    _messages?.Dispose();          // releases the hotkey and the clipboard listener
+    _messages = null;
+    // Don't remove the tray icon here: that call goes to Explorer, which may itself be closing and
+    // could stall the exit. Windows removes the icon when the process ends.
+    if (_singleInstance is not null) { _singleInstance.ReleaseMutex(); _singleInstance.Dispose(); _singleInstance = null; }
+    Environment.Exit(0);
+}
+```
+Nothing is lost: clips are saved as they are copied. The process ends while handling that one message, so
+Windows gets no further answers from this process's windows (see pitfall P14).
 
 ### 5.14 Log
 
@@ -859,7 +900,9 @@ kernel32 `GlobalAlloc(uint, UIntPtr)`, `GlobalLock`, `GlobalUnlock`, `GlobalSize
 `GetMonitorInfo(IntPtr, ref MONITORINFO)`, `GetWindowRect(hwnd, out RECT)`, `SetWindowPos(...)`,
 `SetWindowsHookEx(int, LowLevelMouseProc, IntPtr, uint)`, `UnhookWindowsHookEx`, `CallNextHookEx`,
 kernel32 `GetModuleHandle(string?)` (Unicode), `WindowFromPoint(POINT)`, `GetAncestor(hwnd, uint)`,
-`SendInput(uint, INPUT[], int)`, `GetAsyncKeyState(int) → short`, `MapVirtualKey(uint, uint)`, `DestroyIcon`.
+`SendInput(uint, INPUT[], int)`, `GetAsyncKeyState(int) → short`, `MapVirtualKey(uint, uint)`, `DestroyIcon`,
+kernel32 `SetProcessShutdownParameters(uint dwLevel, uint dwFlags) → bool` (`SetLastError = true`), with constants
+`ShutdownLevelDefault = 0x280` and `SHUTDOWN_NORETRY = 0x1`.
 Helpers: `ForceForeground`, `SetForegroundWithAltNudge`, `KeyInput` (see §5.7), and
 `GetClassNameOf(hwnd)` (a 256-char buffer → string).
 
@@ -1308,6 +1351,22 @@ the bytes exact, so pasted clips are identical to what was copied.
 
 **P13. Tests on SQLite files must call `SqliteConnection.ClearAllPools()`** before deleting temp folders.
 
+**P14. Exit immediately and silently when Windows ends the session.** Without this, restarting Windows while
+the app sat in the tray showed "this app is preventing restart". What actually happened (from the app's log):
+a .NET update had installed a new runtime patch and **removed the folder of the runtime the app was running
+on**. At restart, WPF's own shutdown code (`WmQueryEndSession` → `CriticalShutdown` →
+`ControlsTraceLogger.LogUsedControlsDetails`) needed `System.Diagnostics.Tracing.dll` from that deleted folder
+and threw `FileNotFoundException`. The app's error handler then opened a modal "Something went wrong" dialog,
+and Windows waited for it. A contributing factor: WPF's default handling only exits about a second later,
+and meanwhile Windows' text-input helper windows on the UI thread (`CiceroUIWndFrame`, `MSCTFIME UI`, present
+once you've typed in the popup) answer "no" to `WM_QUERYENDSESSION`. Fix, all three parts:
+- Exit inside `OnSessionEnding` (§5.13). WPF calls `OnSessionEnding` **before** `Shutdown()` and
+  `CriticalShutdown` (verified by decompiling PresentationFramework 10.0.16), so the failing code never runs.
+- Call `SetProcessShutdownParameters(0x280, SHUTDOWN_NORETRY)` at startup (§5.1), so Windows ends the app
+  without prompting.
+- Never show an error dialog while `IsExiting` is true (§5.1 step 1). This also covers tray **Exit**, which
+  goes through the same WPF shutdown code.
+
 ---
 
 ## 11. Build, run, install
@@ -1344,4 +1403,6 @@ Data lives in `%LOCALAPPDATA%\NetClipboardV2\` (`clips.db`, `settings.json`, `lo
 - [ ] Settings: change the hotkey (it can be recorded without opening the popup), the clip limit (old clips are
       deleted), expiry, search mode, start at sign-in (HKCU Run value `NetClipboardV2`), and open the data folder.
 - [ ] A second launch shows "already running"; Exit removes the tray icon and releases the hotkey.
+- [ ] With the app running (after typing in the popup at least once), restarting Windows doesn't list it as
+      preventing the restart, and `log.txt` ends with `Windows is ending the session (…); exiting now.`
 - [ ] `log.txt` never contains clip contents.

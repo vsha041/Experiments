@@ -2,9 +2,9 @@
 
 **Assignment for the implementing LLM** — Start in an empty directory. Build a Windows clipboard history application and its NUnit suite using this document alone. Write the implementation yourself. You need no Ditto checkout, previous NetClipboard project, native project binaries, images, existing database, or private package. Use the Windows APIs and public .NET packages specified below.
 
-**Target** — Reproduce NetClipboardV2 version 0.1.0 as it exists at revision `5129ffa0ba87ba146dd789dff2e9101c9a38861a`. Match the project boundaries, public contracts, stored data, interactions and failure behavior. The revision identifies the reference for auditing. It is unnecessary for the build. The prose, tables, byte examples and acceptance checks below define the deliverable. There is no embedded source listing.
+**Target** — Reproduce NetClipboardV2 version 0.1.0 including the 13 December 2026 shutdown and logging changes. The reference is the working tree based on `5c2d89a` with the updated `NetClipboardV2.cs` (Git blob `325a0b613afa46c3b65e606171a9ed73e6f2c3f1`). These identifiers are for auditing only. Match the project boundaries, public contracts, stored data, interactions and failure behavior described below.
 
-**Reference verification** — The original solution built during `dotnet test NetClipboardV2.sln --no-restore` on Windows with SDK 11.0.100 and Windows Desktop runtime 10.0.15. All 45 cases passed, with zero failed or skipped. The suite exercises core behavior. The desktop interactions below were traced in the C# and XAML and require separate manual verification.
+**Reference verification** — On Windows with SDK 11.0.101 and Windows Desktop runtime 10.0.16, `dotnet test NetClipboardV2.sln --no-restore` built the updated solution with zero warnings or errors and passed all 45 NUnit cases. These cover core behavior. A separate simulated Windows shutdown was reported to produce the expected log entry and immediate exit. Real restart, tray exit and exception handling require separate checks in section 13.
 
 ## Contents
 
@@ -85,7 +85,7 @@ Keep **all authored application C# in one file**, including all window code-behi
 | `NetClipboardV2.Views` | ClipItem, PopupWindow, SettingsWindow, DescriptionWindow |
 | `NetClipboardV2` | App |
 
-Core types are public. Keep interop and services internal. Use public partial WPF window/application classes whose fully qualified names match `x:Class`. Use the project's normal XAML compilation and generated STA entry point. `App.xaml` has explicit shutdown (`OnExplicitShutdown`), no StartupUri and one application resource, a BooleanToVisibilityConverter keyed `BoolToVisibility`. Run the event handlers and dispatcher timers on the WPF UI thread. No background service, web server, account, networking, synchronization, V1 import, Ditto database migration, plugin host or custom dependency injection framework is involved.
+Core types are public. Keep interop and services internal. Use public partial WPF window/application classes whose fully qualified names match `x:Class`. Use the project's normal XAML compilation and generated STA entry point. `App.xaml` has explicit shutdown (`OnExplicitShutdown`), no StartupUri and one application resource, a BooleanToVisibilityConverter keyed `BoolToVisibility`. Run WPF event handlers and dispatcher timers on the UI thread. The process-wide exception handlers in section 11 can log from other threads. No background service, web server, account, networking, synchronization, V1 import, Ditto database migration, plugin host or custom dependency injection framework is involved.
 
 ### XAML event wiring
 
@@ -127,17 +127,36 @@ dotnet publish src/NetClipboardV2 -c Release -o "$env:LOCALAPPDATA\Programs\NetC
 
 The app lives in the notification area. The main interaction is **copy in another application → capture after a short delay → open history with Ctrl + grave accent → select → restore the clipboard → optionally send Ctrl+V**. History is local and persists across restarts.
 
-1. Call base startup, subscribe to DispatcherUnhandledException and acquire an initially owned named mutex `Local\NetClipboardV2-SingleInstance`. If it already exists, show an informational OK message titled `NetClipboardV2` saying “NetClipboardV2 is already running. Look for its icon in the notification area.” Dispose the unowned handle, clear it and shut down. Do not activate the first copy.
-2. Resolve the data directory from `NETCLIPBOARDV2_DATA_DIR` when its length is positive, otherwise use the current user's LocalApplicationData plus `NetClipboardV2`. No trimming. Create it, initialize `log.txt`, log the assembly version and executable path. The override changes files only. The mutex, global hotkey, live clipboard and registry value are shared with an ordinary launch.
+1. Call base startup, then subscribe to `DispatcherUnhandledException`, `AppDomain.CurrentDomain.UnhandledException` and `TaskScheduler.UnobservedTaskException` in that order (section 11). Acquire an initially owned named mutex `Local\NetClipboardV2-SingleInstance`. If it already exists, show an informational OK message titled `NetClipboardV2` saying “NetClipboardV2 is already running. Look for its icon in the notification area.” Dispose the unowned handle, clear it and call `Shutdown()` directly. This second instance exits before logging starts and leaves the first copy alone.
+2. Resolve the data directory from `NETCLIPBOARDV2_DATA_DIR` when its length is positive, otherwise use the current user's LocalApplicationData plus `NetClipboardV2`. No trimming. The override changes files only. The mutex, global hotkey, live clipboard and registry value are shared with an ordinary launch. Create the directory, initialize `log.txt` and log `Starting NetClipboardV2 {assembly version} from {process path}`. Before loading settings, call `SetProcessShutdownParameters(ShutdownLevelDefault, SHUTDOWN_NORETRY)` once to request that Windows end this process without a retry prompt. If it returns false, read `Marshal.GetLastWin32Error()` immediately, log `Couldn't set shutdown parameters (error {code}).` at ERROR level and continue startup.
 3. Determine first run solely by absence of `settings.json`. Load settings, save defaults immediately only on first run. Initialize `clips.db` and run retention immediately.
 4. Create a message-only HWND, attach clipboard and hotkey callbacks, then construct ClipboardAccess with that HWND. Create one reusable PopupWindow taking App. Prewarm it by loading all rows, setting Left and Top to −32000, disabling ShowActivated, showing and hiding once, then restoring ShowActivated. Create the tray with delegates for tray-origin history, settings and exit.
 5. Wire a 100 ms capture DispatcherTimer, initially stopped, and a repeating one-hour retention DispatcherTimer, started immediately. Startup does not proactively capture whatever was on the clipboard.
 6. Refresh an existing Windows startup path if enabled. Log and continue on UnauthorizedAccessException, IOException or SecurityException here.
 7. Register the current hotkey last. Failure logs a conflict, shows the warning in section 10 and leaves tray access and capture running. Success logs the binding. Only first run with successful registration gets a welcome balloon.
-8. Startup catches IOException, UnauthorizedAccessException, SqliteException and InvalidOperationException from initialization. Log “Startup failed”, show an error OK dialog titled `NetClipboardV2` with “NetClipboardV2 couldn't start:” followed by a blank line and the exception message, then exit.
-9. Exit sets `IsExiting` true, cleans up, then invokes application shutdown. OnExit cleans up again before base exit. Make cleanup repeatable, stop both timers, dispose and clear tray and message window, release and dispose the owned mutex, clear it. Normal popup close hides the window and keeps the app running.
+8. Startup catches IOException, UnauthorizedAccessException, SqliteException and InvalidOperationException from initialization. Log `Startup failed` with the exception, show an error OK dialog titled `NetClipboardV2` with “NetClipboardV2 couldn't start:” followed by a blank line and the exception message, then call `ExitApp` with reason `startup failed`. The startup error dialog precedes the exit flag.
 
 App owns read-only-to-callers `Store`, `Settings`, `DataDirectory` and `IsExiting`, the settings path, message window, clipboard, tray, reusable history window, optional settings window, timers and retry counter. The app coordinates `ShowHistory(fromHotkey)`, `PasteAsync(clip, plainText, target)`, `ApplySettings(newSettings, runAtStartup)`, `SuspendHotkey` and `ResumeHotkey`. The UI reads summaries through the store. Retrieve full formats only when necessary.
+
+### Tray exit and failed startup
+
+Closing the popup normally just hides it. Choosing **Exit** from the tray calls `ExitApp(string reason)` with `Exit chosen from the tray menu`. The startup failure path uses the same method with its own reason.
+
+1. Write the INFO line `Exiting ({reason}).` before setting `IsExiting` true.
+2. Run `Cleanup()`. Stop the capture and retention timers, dispose and clear the tray, then dispose and clear the message window to release the hotkey and clipboard listener. If the app owns the mutex, release it, dispose it and clear the reference. Allow partially initialized state.
+3. Call WPF `Shutdown()`. The `OnExit` override runs cleanup again before calling base exit. Cleanup must tolerate repeated calls without double disposal, a second mutex release or an extra exit log line.
+
+### Windows restart, shutdown and sign-out
+
+Override `Application.OnSessionEnding(SessionEndingCancelEventArgs e)` in App. Handle the session query immediately without cancelling, calling the base handler or displaying a dialog.
+
+1. Log `Windows is ending the session ({e.ReasonSessionEnding}); exiting now.` at INFO level. Use the WPF reason verbatim, `Shutdown` for restart or shutdown and `Logoff` for sign-out.
+2. Set `IsExiting` true. Stop both timers, dispose and clear the message window, then release, dispose and clear the owned mutex if present.
+3. Call `Environment.Exit(0)` immediately. Skip `ExitApp`, full `Cleanup` and WPF `Shutdown()`. Do not wait for `OnExit` or dispose the tray icon here. Removing the icon can block on Explorer while it too is exiting. Windows clears the icon after process termination. Captured clips are already committed to SQLite. There is no final read of a clipboard update still waiting on the capture timer.
+
+**Why the paths differ** — In the reported restart incident, updating .NET to 10.0.16 removed the 10.0.15 folder while the app was still using that runtime. During WPF shutdown, loading `System.Diagnostics.Tracing.dll` failed with `FileNotFoundException`. The application's modal error dialog then held up Windows. While the UI thread was still alive, text-input helper windows (`CiceroUIWndFrame` and `MSCTFIME UI`) could also respond “no” to `WM_QUERYENDSESSION`.
+
+In `PresentationFramework.dll` from Windows Desktop 10.0.16, WPF's `WmQueryEndSession` calls `OnSessionEnding` before proceeding to `Shutdown` and `CriticalShutdown`, where `ControlsTraceLogger.LogUsedControlsDetails` runs. Exiting inside the override bypasses that work. Keep the process shutdown setting in startup step 2 and the dialog guard in section 11 as well. The guard also protects tray exit, which still uses WPF shutdown.
 
 ## 3. Core contracts and clipboard bytes
 
@@ -285,6 +304,7 @@ Implement `NativeMethods` as an internal static Win32 interop layer. Use standar
 |---|---|
 | user32 clipboard | AddClipboardFormatListener, RemoveClipboardFormatListener, OpenClipboard, CloseClipboard, EmptyClipboard, GetClipboardData, SetClipboardData, IsClipboardFormatAvailable, EnumClipboardFormats, RegisterClipboardFormat, GetClipboardSequenceNumber |
 | kernel32 | GlobalAlloc, GlobalLock, GlobalUnlock, GlobalSize, GlobalFree, GetCurrentThreadId, GetModuleHandle |
+| kernel32 process shutdown | `SetProcessShutdownParameters(uint dwLevel, uint dwFlags)` returns bool. Import from `kernel32.dll` with `SetLastError=true`. |
 | user32 messages/input | RegisterHotKey, UnregisterHotKey, SendInput, GetAsyncKeyState, MapVirtualKey |
 | user32 focus and placement | GetForegroundWindow, SetForegroundWindow, BringWindowToTop, AttachThreadInput, IsWindow, IsIconic, GetWindowThreadProcessId, GetClassName, GetGUIThreadInfo, ClientToScreen, GetCursorPos, MonitorFromPoint, GetMonitorInfo, GetWindowRect, SetWindowPos |
 | user32 mouse and tray | SetWindowsHookEx, UnhookWindowsHookEx, CallNextHookEx, WindowFromPoint, GetAncestor, DestroyIcon |
@@ -295,6 +315,7 @@ The original also declares SetWinEventHook, UnhookWinEvent, WinEventProc, EVENT_
 |---|---|
 | Message window | HWND_MESSAGE=−3, WM_HOTKEY=0x0312, WM_CLIPBOARDUPDATE=0x031D, MOD_NOREPEAT=0x4000 |
 | Memory | GMEM_MOVEABLE=0x0002, GMEM_ZEROINIT=0x0040 |
+| Process shutdown | `ShutdownLevelDefault = 0x280` preserves default ordering. `SHUTDOWN_NORETRY = 0x1` applies to this process. Both constants are uint. |
 | Placement | MONITOR_DEFAULTTONEAREST=2, SWP_NOSIZE=1, SWP_NOZORDER=4, SWP_NOACTIVATE=0x10 |
 | Mouse | WH_MOUSE_LL=14, GA_ROOT=2, WM_LBUTTONDOWN=0x0201, WM_RBUTTONDOWN=0x0204, WM_MBUTTONDOWN=0x0207, WM_XBUTTONDOWN=0x020B |
 | Input | INPUT_KEYBOARD=1, KEYEVENTF_KEYUP=2, MAPVK_VK_TO_CHAR=2, VK_RETURN=0x0D, VK_SHIFT=0x10, VK_CONTROL=0x11, VK_MENU=0x12, VK_LWIN=0x5B, VK_RWIN=0x5C, VK_V=0x56 |
@@ -385,7 +406,9 @@ Do not track a previous foreground program, restore a minimized window, or choos
 
 ### Outside clicks
 
-While visible, start an idempotent `OutsideClickWatcher`. Install a WH_MOUSE_LL hook with GetModuleHandle(null) and thread 0, retain its delegate and log installation failure with the Win32 error. On nonnegative hook code and left, right, middle or X button down, find the root of WindowFromPoint using GA_ROOT, then its process ID. For a different process, post a Dispatcher.BeginInvoke callback to hide if still visible and no description dialog is active. Always CallNextHookEx. Do not eat the click or read clipboard content from this hook. Same-process menus and dialogs qualify as inside.
+While visible, start an idempotent `OutsideClickWatcher`. Install a WH_MOUSE_LL hook with GetModuleHandle(null) and thread 0, retain its delegate and log installation failure with the Win32 error. On nonnegative hook code and left, right, middle or X button down, find the root of WindowFromPoint using GA_ROOT, then its process ID. For a different process, post a Dispatcher.BeginInvoke callback to hide if still visible and no description dialog is active. Same-process menus and dialogs qualify as inside.
+
+Windows calls `HookProc` directly. Guard all synchronous work from the initial message check through posting the dispatcher callback. Catch `Exception` and log `Error in the outside-click watcher` with the exception. After the guard, always return the result of `CallNextHookEx` with the original arguments, even on error or an ignored message. Keep the hook quick, pass the click through and never read clipboard content here.
 
 Stop and clear the hook and stop the focus timer when hidden. Dispose also stops the hook. Deactivation hides unless the description dialog is open. Cancel ordinary Closing and hide unless App.IsExiting. Retain popup size in memory for the next opening. No size or position is saved to settings.
 
@@ -495,7 +518,9 @@ Generate the icon in memory. Use a transparent square bitmap of side max(16, Sys
 
 - Initialize `log.txt` inside the data directory. Only at initialization, if its length exceeds 1,048,576 bytes, move it to `log.txt.old` overwriting the prior backup. Ignore IOException on rotation and append. A write before initialization does nothing. Serialize appends under a lock. Each line has local `yyyy-MM-dd HH:mm:ss.fff`, space, INFO or ERROR, space, message and platform newline. For errors with exceptions append a colon, space and full exception string.
 - Log operational events, IDs, formats, deletion counts, focus outcomes, window classes, executable path and failures. Do not deliberately record clipboard values, descriptions or window titles. The database holds raw, unencrypted history including paths and full text. Opt-out depends on the copying application supplying the recognized markers. A history limit counts clips, not bytes.
-- On an unexpected WPF dispatcher exception log “Unexpected error” and the exception, show an error dialog titled `NetClipboardV2` with “Something went wrong:” then a blank line, exception message, another blank line and “Details are in {full log path}”. Mark the exception handled.
+- `DispatcherUnhandledException` logs `Unexpected error` with the exception, then sets `e.Handled` true **before** checking `IsExiting`. While exiting, return immediately with no dialog. Otherwise show an error OK dialog titled `NetClipboardV2` with “Something went wrong:” then a blank line, exception message, another blank line and “Details are in {full log path}”.
+- `AppDomain.CurrentDomain.UnhandledException` logs `Fatal error (the app is closing)` when `IsTerminating` is true and `Fatal error (the app is continuing)` otherwise. Include `ExceptionObject` if it is an Exception, otherwise wrap its nullable string representation in a new Exception. This handler only logs the error.
+- `TaskScheduler.UnobservedTaskException` logs `Unobserved error in a background task` with `args.Exception`, then calls `args.SetObserved()`. Neither last-resort handler opens a dialog. Failures before log initialization and abrupt process failures such as stack overflow may leave no log entry.
 - Browser and Electron caret reporting varies. Fallback is the mouse. Concurrent apps can hold the default hotkey. A normal user process may fail to send input to an elevated target. Managed Windows policies can prevent startup registration or running a per-user copy.
 - The reference does synchronous clipboard retries, SQLite work, thumbnail generation and filtering on the dispatcher. Rapid updates may be coalesced. Regex timeout applies per field. Large histories or images can delay the UI. Clipboard content can change between restoring a clip and sending the keys. These are compatibility observations, not extra features to implement.
 
@@ -592,7 +617,9 @@ The following are additional desktop checks, separate from the 45 automated case
 
 | Scenario | Steps and expected observation |
 |---|---|
-| Fresh launch and exit | With the shortcut free, launch once. Only the tray icon remains and the welcome appears. The folder contains defaults, log and version-1 database. A second instance shows the information dialog and exits. Closing history keeps the first instance running. Exit removes the icon and releases the binding and mutex. Relaunch with the same files and verify no second welcome. |
+| Fresh launch and tray exit | With the shortcut free, launch once. Only the tray icon remains and the welcome appears. The folder contains defaults, log and version-1 database. A second instance shows the information dialog and exits. Closing history keeps the first instance running. Choose tray Exit. Expect one `Exiting (Exit chosen from the tray menu).` line, no error dialog, removal of the icon and release of the binding and mutex. Relaunch with the same files and verify no second welcome. |
+| Windows session ending | On a disposable Windows test machine, open history and type in the search box to exercise text input. At the next planned restart, verify Windows does not list NetClipboardV2 as blocking restart and no modal error appears. Inspect the previous session's log before relaunch. Its last message should be `Windows is ending the session (Shutdown); exiting now.` with no shutdown error or separate `Exiting (…)` line. Expect `Logoff` on sign-out. Record any simulated session query separately from a real restart. |
+| Startup and error paths | For a handled startup failure after logging begins, expect `Startup failed` with exception details, the startup error dialog and then `Exiting (startup failed).` A failed shutdown-parameter call alone must log the Win32 error and allow startup to continue. Review the dispatcher guard, both last-resort handlers and hook forwarding against sections 8 and 11. Distinguish code review from runtime checks. |
 | Rich capture and replay | Copy bold text containing non-ASCII characters from a rich editor, wait for capture, then copy another item. From a normal editor use the hotkey and paste the older row. Formatting is available to a compatible receiver. Repeat via Shift+Enter, Shift+double-click and the row button. Plain output contains the original text, the same row is promoted and no extra plain row appears. |
 | Clipboard-only behavior | Use tray history to choose a clip. Clipboard changes and row moves up without injected paste. Repeat from the desktop and with a target closed or minimized before delivery where possible. No minimized target is restored. Verify manual Ctrl+V still works. |
 | Files and pictures | Copy two test files with spaces in paths. Inspect names, full-path search, normal file replay and plain CRLF paths. Copy a real bitmap or PNG. Verify thumbnail scaling, dimensions, absence of the plain button on an image without text, disabled plain menu and feedback on Shift+Enter. |

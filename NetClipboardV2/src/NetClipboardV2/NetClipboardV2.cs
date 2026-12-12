@@ -1170,6 +1170,13 @@ namespace NetClipboardV2.Interop
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        // Shutdown behaviour (per process, no admin needed)
+        public const uint ShutdownLevelDefault = 0x280;
+        public const uint SHUTDOWN_NORETRY = 0x1;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetProcessShutdownParameters(uint dwLevel, uint dwFlags);
     }
 }
 
@@ -1758,16 +1765,24 @@ namespace NetClipboardV2.Services
         private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
             // Keep this quick: Windows waits for it before delivering the click.
-            if (nCode >= 0 && (int)wParam is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN)
+            try
             {
-                var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                var root = GetAncestor(WindowFromPoint(info.pt), GA_ROOT);
-                GetWindowThreadProcessId(root, out var processId);
-                if (processId != _ownProcessId)
+                if (nCode >= 0 && (int)wParam is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN)
                 {
-                    // Clicks on the popup, its right-click menu or its dialogs belong to this app and are ignored.
-                    dispatcher.BeginInvoke(onOutsideClick);
+                    var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                    var root = GetAncestor(WindowFromPoint(info.pt), GA_ROOT);
+                    GetWindowThreadProcessId(root, out var processId);
+                    if (processId != _ownProcessId)
+                    {
+                        // Clicks on the popup, its right-click menu or its dialogs belong to this app and are ignored.
+                        dispatcher.BeginInvoke(onOutsideClick);
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                // Windows calls this directly; an exception escaping here would crash the app without a log entry.
+                Log.Error("Error in the outside-click watcher", ex);
             }
 
             return CallNextHookEx(_hook, nCode, wParam, lParam);
@@ -2678,6 +2693,16 @@ namespace NetClipboardV2
             base.OnStartup(e);
             DispatcherUnhandledException += OnUnhandledException;
 
+            // Last-resort logging for errors that never reach the UI thread's handler above.
+            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+                Log.Error($"Fatal error (the app is {(args.IsTerminating ? "closing" : "continuing")})",
+                    args.ExceptionObject as Exception ?? new Exception(args.ExceptionObject?.ToString()));
+            TaskScheduler.UnobservedTaskException += (_, args) =>
+            {
+                Log.Error("Unobserved error in a background task", args.Exception);
+                args.SetObserved();
+            };
+
             _singleInstance = new Mutex(initiallyOwned: true, @"Local\NetClipboardV2-SingleInstance", out var createdNew);
             if (!createdNew)
             {
@@ -2697,7 +2722,7 @@ namespace NetClipboardV2
             {
                 Log.Error("Startup failed", ex);
                 MessageBox.Show($"NetClipboardV2 couldn't start:\n\n{ex.Message}", AppName, MessageBoxButton.OK, MessageBoxImage.Error);
-                ExitApp();
+                ExitApp("startup failed");
             }
         }
 
@@ -2705,6 +2730,32 @@ namespace NetClipboardV2
         {
             Cleanup();
             base.OnExit(e);
+        }
+
+        /// <summary>
+        /// Windows is restarting, shutting down or signing out. Exit at once: while this process lives,
+        /// Windows' text-input helper windows on its thread (CiceroUIWndFrame, MSCTFIME UI) answer "no" to
+        /// the end-session query, and Windows then lists the app as preventing the restart.
+        /// Clips are saved as they are copied, so nothing is lost.
+        /// </summary>
+        protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+        {
+            Log.Info($"Windows is ending the session ({e.ReasonSessionEnding}); exiting now.");
+            IsExiting = true;
+            _captureTimer.Stop();
+            _retentionTimer.Stop();
+            _messages?.Dispose(); // releases the hotkey and the clipboard listener
+            _messages = null;
+            // The tray icon is not removed here: that call goes to Explorer, which may itself be closing,
+            // and could stall the exit. Windows removes the icon when the process ends.
+            if (_singleInstance is not null)
+            {
+                _singleInstance.ReleaseMutex();
+                _singleInstance.Dispose();
+                _singleInstance = null;
+            }
+
+            Environment.Exit(0);
         }
 
         private void Start()
@@ -2716,6 +2767,13 @@ namespace NetClipboardV2
             Directory.CreateDirectory(DataDirectory);
             Log.Initialize(DataDirectory);
             Log.Info($"Starting {AppName} {typeof(App).Assembly.GetName().Version} from {Environment.ProcessPath}");
+
+            // At restart/shutdown, let Windows end this background app without showing a
+            // "this app is preventing restart" prompt for it. Default shutdown order (0x280).
+            if (!SetProcessShutdownParameters(ShutdownLevelDefault, SHUTDOWN_NORETRY))
+            {
+                Log.Error($"Couldn't set shutdown parameters (error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()}).");
+            }
 
             _settingsPath = Path.Combine(DataDirectory, "settings.json");
             var firstRun = !File.Exists(_settingsPath);
@@ -2735,7 +2793,7 @@ namespace NetClipboardV2
             _clipboard = new ClipboardAccess(_messages.Handle);
             _popup = new PopupWindow(this);
             _popup.Prewarm();
-            _tray = new TrayIcon(() => ShowHistory(fromHotkey: false), ShowSettings, ExitApp);
+            _tray = new TrayIcon(() => ShowHistory(fromHotkey: false), ShowSettings, () => ExitApp("Exit chosen from the tray menu"));
 
             _captureTimer.Tick += OnCaptureTick;
             _retentionTimer.Tick += (_, _) => ApplyRetention();
@@ -2963,8 +3021,9 @@ namespace NetClipboardV2
             }
         }
 
-        private void ExitApp()
+        private void ExitApp(string reason)
         {
+            Log.Info($"Exiting ({reason}).");
             IsExiting = true;
             Cleanup();
             Shutdown();
@@ -2989,9 +3048,17 @@ namespace NetClipboardV2
         private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
         {
             Log.Error("Unexpected error", e.Exception);
+            e.Handled = true;
+            if (IsExiting)
+            {
+                // Never block an exit (e.g. a Windows restart) with a dialog. Seen in practice: after a .NET
+                // update removed the running runtime's folder, WPF's own shutdown code failed to load
+                // System.Diagnostics.Tracing, and the dialog made Windows wait.
+                return;
+            }
+
             MessageBox.Show($"Something went wrong:\n\n{e.Exception.Message}\n\nDetails are in {Path.Combine(DataDirectory, "log.txt")}",
                 AppName, MessageBoxButton.OK, MessageBoxImage.Error);
-            e.Handled = true;
         }
     }
 }
