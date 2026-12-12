@@ -1,6 +1,6 @@
 ---
 name: dotnet-decompile
-description: Inspect .NET assembly implementations with ilspycmd only when the implementation is needed for the task and accessible source code is unavailable. Use for understanding NuGet package internals, internal classes, method behavior, or dependency registrations hidden inside compiled DLLs; do not activate for routine builds, dependency injection questions, or test design when available source is sufficient.
+description: Inspect how compiled .NET code actually works by decompiling it with ilspycmd, when the implementation matters to the task and no accessible source exists. Use for NuGet package internals, .NET shared framework assemblies, internal classes, method behavior, or service and dependency registrations inside compiled DLLs. Avoid using when the source is in the workspace or reachable through Source Link, or for routine builds and questions, the available source already answers.
 ---
 
 # .NET Assembly Decompilation
@@ -34,14 +34,21 @@ Verify availability with `ilspycmd --version`. If unavailable, notify the user b
    - The usual managed implementation is under `<global-packages>/<package-id-lowercase>/<version>/lib/<tfm>/`.
    - Do not assume `lib/<tfm>/` is always correct. RID-specific managed implementations may live under `runtimes/<rid>/lib/<tfm>/`.
    - Inspect the applicable target's `runtime` and `runtimeTargets` assets in `project.assets.json`, the project's RID, and existing build/publish output to find the matching implementation. Do not choose a RID-specific candidate just because its file exists.
+   - If the package isn't in the cache, or `obj/project.assets.json` doesn't exist yet, restore only the relevant project: `dotnet restore "path/to/Project.csproj"`. A build isn't needed. If restore asks for feed credentials or fails, stop and tell the user instead of working around it.
 
    **For an assembly built by this solution:**
    - Prefer an existing implementation DLL in the relevant project's `bin/<Configuration>/<tfm>/` (sometimes with an additional `<rid>/` segment).
    - If missing and a build is necessary, build **only the relevant project** using its explicit `.csproj` path. Prefer `dotnet build "path/to/Project.csproj" --no-restore --verbosity quiet --nologo` when assets have already been restored.
-   - Avoid an entire solution build or implicit restore merely to locate a DLL. If required prerequisites are missing or the build fails, explain the limitation; use a cached package only if it matches the intended version and implementation.
+   - Avoid building the entire solution merely to locate a DLL. If the build fails, explain the limitation; use a cached package only if it matches the intended version and implementation.
+
+   **For a .NET shared framework assembly** (for example `System.*`, `Microsoft.AspNetCore.*`, or a package that .NET 10+ pruned at restore because the runtime already provides it):
+   - These are not in the NuGet cache. List the installed runtimes and their folders with `dotnet --list-runtimes`.
+   - Implementations are under `<dotnet-root>/shared/<framework-name>/<version>/`, for example `shared/Microsoft.NETCore.App/10.0.x/` or `shared/Microsoft.AspNetCore.App/10.0.x/`.
+   - Pick the version the app runs on: the framework name and version in the app's `*.runtimeconfig.json` in the build output, normally rolled forward to the highest installed patch of that major.minor version.
+   - Some assemblies (for example `Microsoft.Extensions.*`) come from a NuGet package in one project and from the shared framework in another. Check the app's `*.deps.json` in the build output: if the assembly is listed under a package's `runtime` assets, the app loads it from that package; if not, it most likely comes from the shared framework.
 
 4. **Exclude reference assemblies.**
-   - Prefer runtime implementation assets, not `ref/<tfm>/` or build intermediates such as `obj/**/ref/` or `obj/**/refint/`.
+   - Prefer runtime implementation assets, not `ref/<tfm>/`, framework reference packs under `<dotnet-root>/packs/*.Ref/`, or build intermediates such as `obj/**/ref/` or `obj/**/refint/`.
    - `compile` assets may be reference assemblies; `runtime` assets generally contain implementations. Consider RID-specific assets as described above.
    - Placeholder-looking decompiled bodies (such as `throw null;`) are a reason to **verify** whether the assembly is a reference assembly, not definitive proof by themselves.
 
