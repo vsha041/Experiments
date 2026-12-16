@@ -75,11 +75,13 @@ The following requirements are particularly important:
   Encrypt text, descriptions, thumbnails and raw formats before SQLite
   receives them. Generate a fresh nonce for every encryption. Store
   only the keyed HMAC of the section 3 SHA-256 hex digest for duplicates.
-- Delete legacy history and create an empty database only when
-  user_version is 1 and the ClipKey table is absent. Preserve an
-  encrypted history whose version was reset.
+- When no database exists, create a new encrypted one. Delete an
+  existing history only when user_version is 1 and the ClipKey table
+  is absent, then start an empty encrypted one. Preserve an encrypted
+  history whose version was reset.
   Refuse newer versions. Never replace a missing key while clips exist.
-- On a key unlock failure, default to No and exit with history intact.
+- On a key unlock failure, show the specified Yes/No warning with No
+  preselected. Any answer other than Yes exits with history intact.
   Only Yes may set the locked database aside and start a new history.
   Follow the specified pool, WAL and shared-memory file handling.
 - Keep damaged summaries visible and deletable. If a saved format

@@ -772,7 +772,8 @@ parameters (`$name`, with null → `DBNull.Value`). Time = `time ?? TimeProvider
 
 **What is encrypted:** `Text`, `Description`, `Thumbnail` and `ClipFormats.Data` are encrypted by `ClipCipher` in
 the app, so SQLite (and its WAL file) never sees readable contents. `Hash` is keyed. Dates, SortOrder, Kind, image
-size and format names stay readable.
+size and format names stay readable. Each encrypted value is exactly 28 bytes longer than its original, so the byte
+length of the content can also be worked out.
 
 **`Initialize() → bool`** (true = an old, unencrypted history was deleted). First, if the file exists, read
 `PRAGMA user_version` and whether the table `ClipKey` exists:

@@ -105,6 +105,7 @@ random, made on first start, and saved inside `clips.db`, itself encrypted by Wi
 account. There is no password to type, and no admin rights are needed.
 
 - **Still readable in the file:** dates, the type of each clip, image sizes and format names such as `HTML Format`.
+  The length of each clip can also be worked out from its encrypted size, but not what it says.
 - **Protects against:** other standard users on the PC, and anyone who gets a copy of the file (a backup, a synced
   folder, another PC) without your Windows sign-in details.
 - **Doesn't protect against:** programs running as you, someone using your unlocked PC, or a determined
