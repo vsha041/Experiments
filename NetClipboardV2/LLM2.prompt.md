@@ -34,6 +34,10 @@ PHASE 1 — UNDERSTAND AND RECONCILE THE SPECIFICATIONS
 - Use REBUILD_SPEC.LLM1.md as the primary reference for exact XAML
   layouts, project files, manifest, implementation examples, Win32
   declarations and development pitfalls.
+- Target encrypted history with SQLite schema 2. Reconcile sections
+  5.1, 5.4, 6.5 and 9 of REBUILD_SPEC.LLM1.md with sections 2, 4, 7
+  and 12 of REBUILD_SPEC.LLM2.md. Check both version and table presence
+  before deciding whether a database is legacy plaintext.
 - Validate the correctness of implementation examples before using them.
 - If the specifications disagree, determine which interpretation is
   technically correct and most consistent with the intended behavior.
@@ -57,13 +61,30 @@ Build the complete solution in the current working directory.
 
 The following requirements are particularly important:
 
-- C# and WPF targeting .NET 10 for Windows.
+- C# and WPF targeting .NET 10 on Windows 11, running as a standard user.
 - All application C# code must reside in NetClipboardV2.cs.
 - Keep XAML layouts in their separate files as specified.
 - Preserve the specified namespaces, class names, public APIs and
   project structure.
 - Use the specified NuGet packages and versions.
-- Use SQLite with the exact specified database schema.
+- Use the specified SQLite schema 2 and ClipKey table. Protect the
+  random 32-byte history key with Windows DPAPI CurrentUser. Use the
+  existing Windows Desktop framework without extra packages.
+- Follow section 4 of REBUILD_SPEC.LLM2.md for both HKDF labels, the
+  AES-256-GCM byte layout and the exact associated data for each field.
+  Encrypt text, descriptions, thumbnails and raw formats before SQLite
+  receives them. Generate a fresh nonce for every encryption. Store
+  only the keyed HMAC of the section 3 SHA-256 hex digest for duplicates.
+- Delete legacy history and create an empty database only when
+  user_version is 1 and the ClipKey table is absent. Preserve an
+  encrypted history whose version was reset.
+  Refuse newer versions. Never replace a missing key while clips exist.
+- On a key unlock failure, default to No and exit with history intact.
+  Only Yes may set the locked database aside and start a new history.
+  Follow the specified pool, WAL and shared-memory file handling.
+- Keep damaged summaries visible and deletable. If a saved format
+  cannot be decrypted, warn and leave the popup open without writing
+  to the clipboard, promoting the clip or sending input.
 - Implement all seven clipboard formats with raw byte preservation.
 - Implement clipboard monitoring, privacy exclusions, duplicate
   detection, search, retention, thumbnails and descriptions.
@@ -72,14 +93,14 @@ The following requirements are particularly important:
 - Preserve the specified window activation, focus handling, clipboard
   restoration and paste-target behavior.
 - Make plain text the default for Enter and double-click. Paste copied
-  files as full paths, one per line. If a clip has no text, restore its
-  original formats without a warning.
+  files as full paths, one per line. For a clip without text, restore
+  the original formats if they decrypt successfully.
 - Restore all saved formats with Shift+Enter, Shift+double-click or
   Actual Text. For copied files this restores the file drop.
 - Show the Actual Text button only on hovered or selected rows with
   both nonempty text and at least one format other than CF_UNICODETEXT
   or CF_TEXT. Derive HasOtherFormats from saved format names in both
-  GetAll and Get. Keep schema version 1 and add no paste setting.
+  GetAll and Get. Keep this flag computed and add no paste setting.
 - Implement startup registration without requiring administrator rights.
 - Preserve the application's identity, data directory, configuration
   format and single-instance behavior.
@@ -102,12 +123,11 @@ to verify API behavior.
 
 PHASE 4 — BUILD AND TEST
 
-- Recreate the complete NUnit test project described in the
-  specifications.
-- Recreate all 47 NUnit cases (42 test methods) with the assertions
-  in section 12 of REBUILD_SPEC.LLM2.md. Include both
-  OfferActualText_OnlyForTextWithOtherFormats and
-  GetAll_ReportsWhetherClipHasOtherFormats.
+- Recreate all 63 NUnit cases (56 test methods) across seven fixtures
+  with the assertions in section 12 of REBUILD_SPEC.LLM2.md. Include
+  the eight ClipCipherTests and eight ClipStoreEncryptionTests cases,
+  real CurrentUser DPAPI, the failing protector scenario, and the
+  existing plain-text and Actual Text tests.
 - Run dotnet restore.
 - Run dotnet build.
 - Run dotnet test.
@@ -115,13 +135,14 @@ PHASE 4 — BUILD AND TEST
 - Do not weaken, remove or modify expected test behavior merely to
   make tests pass.
 - Verify both Debug and Release builds.
-- Verify that the application can be published successfully.
+- Verify publishing to a temporary output directory without installing
+  or launching the published executable.
 
-Where possible, perform functional desktop testing using an isolated
-test environment and synthetic clipboard data.
-
-Do not interfere with my existing clipboard history, startup settings
-or personal data during testing.
+Run only automated tests with synthetic content and temporary databases.
+Leave section 13 desktop checks to me. Do not launch the tray app,
+access my history or live clipboard, change startup registration or
+send synthetic keyboard or mouse input. The data directory override
+alone does not isolate those Windows resources.
 
 PHASE 5 — FINAL INDEPENDENT REVIEW
 
@@ -140,6 +161,8 @@ Specifically check for:
 - Focus and paste-target problems.
 - Incorrect keyboard and mouse behavior.
 - Database or settings incompatibilities.
+- Readable clip content reaching SQLite or the WAL, incorrect key handling,
+  incorrect version checks and unsafe recovery after decryption errors.
 - Missing error handling.
 - UI layout differences.
 - Missing test cases.
@@ -156,10 +179,11 @@ FINAL DELIVERABLES
 1. A complete, buildable NetClipboardV2 solution.
 2. All application source files.
 3. The complete NUnit test project.
-4. A README.md containing build, run, publish and usage instructions.
+4. A README.md covering build, run, publish, usage, encryption limits,
+   readable metadata, legacy deletion, older builds and locked recovery.
 5. A VERIFICATION.md containing a requirements coverage checklist,
    actual build and test results, remaining limitations, any deviations
-   from the specifications and any manual tests that could not be run.
+   from the specifications, conflicts resolved and desktop checks for me.
 
 Work through all phases to completion. Do not stop after producing a
 plan or a partial implementation.
@@ -168,3 +192,4 @@ Prioritize correctness, completeness and fidelity to the specifications
 over speed.
 
 Ask questions if necessary. Do not invent missing requirements.
+Do not commit changes unless I ask.

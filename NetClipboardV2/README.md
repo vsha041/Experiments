@@ -24,6 +24,8 @@ It runs as a normal user. Nothing in it needs admin rights.
 - **No duplicates**: copying something that's already saved moves it to the top instead.
 - **History limit**: keeps the newest 1000 clips by default (changeable). Optionally deletes clips not
   used for a number of days (off by default).
+- **Encrypted history**: what you copied is saved encrypted, tied to your Windows account
+  (see [Encryption](#encryption)).
 - **Popup on Ctrl + `**: opens next to the text cursor (or the mouse pointer when the app doesn't show
   its cursor), with text previews, image thumbnails and search as you type (simple words or regex).
 - **Paste as plain text (the default)**: Enter or double-click. Copied files paste as their full paths,
@@ -89,19 +91,37 @@ The app needs the .NET 10 Desktop Runtime (`Microsoft.WindowsDesktop.App 10.x` i
 
 `%LOCALAPPDATA%\NetClipboardV2\`:
 
-- `clips.db`: the SQLite history (tables `Clips` and `ClipFormats`)
+- `clips.db`: the SQLite history (tables `Clips`, `ClipFormats` and `ClipKey`), with its contents encrypted
 - `settings.json`: settings (the startup option lives in the registry instead)
 - `log.txt`: what happened and errors. It never contains clip contents.
 
 To use another folder (for example for testing), set the environment variable
 `NETCLIPBOARDV2_DATA_DIR` before starting the app.
 
+## Encryption
+
+Clip text, descriptions, thumbnails and all saved clipboard data are encrypted with AES-256-GCM. The key is
+random, made on first start, and saved inside `clips.db`, itself encrypted by Windows (DPAPI) for your Windows
+account. There is no password to type, and no admin rights are needed.
+
+- **Still readable in the file:** dates, the type of each clip, image sizes and format names such as `HTML Format`.
+- **Protects against:** other standard users on the PC, and anyone who gets a copy of the file (a backup, a synced
+  folder, another PC) without your Windows sign-in details.
+- **Doesn't protect against:** programs running as you, someone using your unlocked PC, or a determined
+  administrator of this PC or of its domain.
+- **Updating from a version without encryption:** the first start **deletes the old, unencrypted history** and
+  starts an empty one. Like any deleted file, traces may stay on the disk until Windows reuses the space. Don't
+  run an older build on the same data folder afterwards: it can't read the clips and would save new ones unencrypted.
+- **If Windows can't unlock the key** (for example after an administrator resets your password, or when the file
+  comes from another PC), the app asks whether to start a new history or exit. A new history keeps the old file as
+  `clips.locked-<date>-<time>.db`.
+
 ## Project layout
 
 | Project | Contains |
 |---|---|
 | `src/NetClipboardV2` | The whole WPF app: all C# in `NetClipboardV2.cs`, plus the 4 XAML layouts and `app.manifest` |
-| `tests/NetClipboardV2.Tests` | NUnit tests (same tests as V1), in several files. Windows-only, since they reference the app project |
+| `tests/NetClipboardV2.Tests` | NUnit tests (V1's tests plus newer ones, such as encryption), in several files. Windows-only, since they reference the app project |
 
 ## Known limits
 

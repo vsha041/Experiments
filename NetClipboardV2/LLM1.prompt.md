@@ -36,12 +36,12 @@ Hard constraints
 
 Order of work
 1. Solution, projects, .gitignore and README, exactly as specified.
-2. Core (formats, parsing, DIB, SQLite store, search, settings), then all 47 NUnit tests.
+2. Core (formats, parsing, DIB, SQLite store, search, settings), then all 63 NUnit tests.
    Run `dotnet test` and get it fully green before moving on.
 3. Win32 interop and services (clipboard, hotkey, paste, placement, outside-click hook, tray,
    startup entry, log).
 4. Windows and XAML (popup, settings, description dialog) and the App startup and wiring.
-5. Final check: `dotnet build` with 0 warnings and 0 errors, and `dotnet test` with 47 passing.
+5. Final check: `dotnet build` with 0 warnings and 0 errors, and `dotnet test` with 63 passing.
 
 Rules while you work
 - Never change or weaken a test to make it pass. Fix the code. If you believe a test in the spec

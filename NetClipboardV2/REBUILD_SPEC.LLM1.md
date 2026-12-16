@@ -15,7 +15,8 @@ only a description, any implementation with the same behaviour is fine.
 A small clipboard-history tool for Windows, a basic take on the open-source clipboard manager *Ditto*:
 
 - It runs in the background with a notification-area (tray) icon and **no main window**.
-- It saves everything copied to the Windows clipboard (7 formats, raw bytes) in a local SQLite database.
+- It saves everything copied to the Windows clipboard (7 formats, raw bytes) in a local SQLite database,
+  **encrypted** with a key that only the user's Windows account can unlock.
 - **Ctrl + `** (backtick) opens a popup list of earlier clips near the text cursor. You search, then paste
   a clip **as plain text** by default (Enter or double-click) or **as the actual text, with its formatting**
   (Shift+Enter, Shift+double-click or a per-row "Actual Text" button) straight into the app you were using.
@@ -49,7 +50,7 @@ NetClipboardV2/
 ├─ REBUILD_SPEC.LLM1.md             this file
 ├─ src/NetClipboardV2/
 │  ├─ NetClipboardV2.csproj           WPF app (WinExe)
-│  ├─ NetClipboardV2.cs               ALL C# of the app (~3,000 lines)
+│  ├─ NetClipboardV2.cs               ALL C# of the app (~3,400 lines)
 │  ├─ App.xaml                        Application: no StartupUri, resources
 │  ├─ PopupWindow.xaml                history popup layout
 │  ├─ SettingsWindow.xaml             settings window layout
@@ -60,7 +61,9 @@ NetClipboardV2/
    ├─ TestData.cs                     helpers that build raw clipboard bytes + a fake clock
    ├─ ClipContentTests.cs
    ├─ DibConverterTests.cs
+   ├─ ClipCipherTests.cs
    ├─ ClipStoreTests.cs
+   ├─ ClipStoreEncryptionTests.cs
    ├─ ClipSearchTests.cs
    └─ SettingsStoreTests.cs
 ```
@@ -190,8 +193,8 @@ Order of sections:
        System.Windows.ResourceDictionaryLocation.SourceAssembly)]
    ```
 2. **CORE** (`namespace NetClipboardV2.Core`, public types, no UI): `ClipFormatNames`, models
-   (`ClipFormatData`, `ClipKind`, `AddResult`, `ClipSummary`), `ClipContent`, `DibConverter`, `ClipStore`,
-   `SearchMode` + `ClipSearch`, `HotkeyModifiers` + `HotkeyBinding` + `AppSettings` + `SettingsStore`.
+   (`ClipFormatData`, `ClipKind`, `AddResult`, `ClipSummary`), `ClipContent`, `DibConverter`,
+   `IKeyProtector` + `DpapiKeyProtector` + `KeyUnavailableException` + `ClipCipher`, `ClipStore`, `SearchMode` + `ClipSearch`, `HotkeyModifiers` + `HotkeyBinding` + `AppSettings` + `SettingsStore`.
 3. **INTEROP** (`namespace NetClipboardV2.Interop`): `internal static class NativeMethods`.
 4. **SERVICES** (`namespace NetClipboardV2.Services`, internal): `Log`, `MessageWindow`, `ClipboardAccess`
    (+ `ReadStatus`), `PasteTarget`, `PasteSender`, `WindowPlacement`, `OutsideClickWatcher`,
@@ -202,7 +205,7 @@ Order of sections:
 
 **Important WPF detail:** WPF projects do **not** get `System.IO` as an implicit global using (it would clash
 with `System.Windows.Shapes.Path`). Every namespace block that uses `File`, `Directory` or `Path` must say
-`using System.IO;` itself (that includes the Core blocks for `ClipContent` and `AppSettings`).
+`using System.IO;` itself (that includes the Core blocks for `ClipContent`, `ClipStore` and `AppSettings`).
 
 The implicit usings in this WPF project are exactly (from the generated `GlobalUsings.g.cs`): `System`,
 `System.Collections.Generic`, `System.Linq`, `System.Threading`, `System.Threading.Tasks`. WPF drops both
@@ -240,7 +243,15 @@ The implicit usings in this WPF project are exactly (from the generated `GlobalU
    to end this background app at restart/shutdown without a "this app is preventing restart" prompt). On
    failure, log `Couldn't set shutdown parameters (error {win32 error}).` and continue. See §5.13 and pitfall P14.
 5. Settings: `settings.json` in the data folder. First run means the file doesn't exist; then save the defaults.
-6. Database: `clips.db` in the data folder. `Initialize()`, then apply retention.
+6. Database: `clips.db` in the data folder. `Initialize()` (§6.5), then apply retention.
+   - If it returns true, log `Deleted the old, unencrypted history and started a new, encrypted one.`
+   - On `KeyUnavailableException`: log `Couldn't unlock the clipboard history` with the exception, and show a
+     Yes/No MessageBox (Warning, **default No**): *"Your saved clipboard history can't be read. {ex.Message}\n\nThis
+     can happen after an administrator resets your password, or if the history came from another PC or Windows
+     account. On a work PC it can be temporary: try connecting to your company network and signing in
+     again.\n\nStart a new history? The old one is renamed and kept.\n\nYes: start a new history\nNo: exit and change
+     nothing"*. Yes → `SetAsideDatabase()`, log `Kept the locked history as {file name}; starting a new one.`,
+     `Initialize()` again, continue. No → `ExitApp("the history's key couldn't be unlocked")`.
 7. Create the hidden message window (clipboard listener + hotkey), the clipboard accessor, the popup (and
    **prewarm** it), and the tray icon.
 8. Start the hourly retention timer.
@@ -252,8 +263,8 @@ The implicit usings in this WPF project are exactly (from the generated `GlobalU
     info balloon: title *"NetClipboardV2 is running"*, text *"Copy things as usual. Press {hotkey} to open your
     clipboard history."*
 
-If steps 3–10 throw `IOException`, `UnauthorizedAccessException`, `SqliteException` or
-`InvalidOperationException`: log *"Startup failed"*, show the MessageBox *"NetClipboardV2 couldn't
+If steps 3–10 throw `IOException`, `UnauthorizedAccessException`, `SqliteException`,
+`InvalidOperationException` or `CryptographicException`: log *"Startup failed"*, show the MessageBox *"NetClipboardV2 couldn't
 start:\n\n{message}"* (Error), and exit.
 
 `App.xaml` has `ShutdownMode="OnExplicitShutdown"` and **no StartupUri**; the app lives in the tray.
@@ -414,7 +425,9 @@ search box.
 ### 5.4 Pasting
 
 **`App.PasteAsync(clip, plainText, target)`:**
-1. Load the clip's formats from the store; if there are none, stop.
+1. Load the clip's formats from the store; if there are none, stop. On `CryptographicException` (damaged data): log
+   `Couldn't decrypt clip {id}` with the exception, show a warning balloon *"Couldn't paste"* / *"This clip is damaged
+   and can't be read."* and stop. The popup stays open.
 2. Plain text: `text = ClipContent.GetPlainText(formats)`; if null, stop. Hide the popup, then
    `clipboard.WriteText(text)` (only `CF_UNICODETEXT` = UTF-16LE of `text + "\0"`).
    Formatted: hide the popup, then `clipboard.Write(formats)` (all saved formats in their stored order).
@@ -751,23 +764,38 @@ pixels. No 14-byte file header.
 
 ### 6.5 `ClipStore` (SQLite via Microsoft.Data.Sqlite)
 
-Constructor `(string databasePath, TimeProvider? time = null)`; the connection string uses `DataSource = path`,
+Constructor `(string databasePath, TimeProvider? time = null, IKeyProtector? keyProtector = null)` (default
+`DpapiKeyProtector`, §6.5.1); the connection string uses `DataSource = path`,
 `ForeignKeys = true`, `Pooling = true`. Every method opens its own connection (`using`), and commands use named
 parameters (`$name`, with null → `DBNull.Value`). Time = `time ?? TimeProvider.System`; timestamps are stored as
 **Unix milliseconds (UTC)**.
 
-**`Initialize()`**, run in this order on one connection:
+**What is encrypted:** `Text`, `Description`, `Thumbnail` and `ClipFormats.Data` are encrypted by `ClipCipher` in
+the app, so SQLite (and its WAL file) never sees readable contents. `Hash` is keyed. Dates, SortOrder, Kind, image
+size and format names stay readable.
+
+**`Initialize() → bool`** (true = an old, unencrypted history was deleted). First, if the file exists, read
+`PRAGMA user_version` and whether the table `ClipKey` exists:
+- version > 2 → throw `InvalidOperationException("The clipboard history was saved by a newer version of this app.")`.
+- version 1 **and** no `ClipKey` table → a history from before encryption. Close the pooled connections
+  (`SqliteConnection.ClearPool`), then delete `-wal`, `-shm` and the database, in that order. (An old build that
+  opens a new database sets its version back to 1, so the version alone isn't enough.)
+
+Then run this in order on one connection, with everything after the first two pragmas in **one transaction**:
 ```sql
 PRAGMA auto_vacuum = FULL;   -- only takes effect on a new, empty database
 PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS ClipKey(
+    Id INTEGER PRIMARY KEY CHECK (Id = 1),
+    ProtectedKey BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS Clips(
     Id INTEGER PRIMARY KEY AUTOINCREMENT,
     SortOrder INTEGER NOT NULL,
     CreatedUtc INTEGER NOT NULL,
     LastUsedUtc INTEGER NOT NULL,
     Kind INTEGER NOT NULL,
-    Text TEXT NULL,
-    Description TEXT NULL,
+    Text BLOB NULL,
+    Description BLOB NULL,
     ImageWidth INTEGER NULL,
     ImageHeight INTEGER NULL,
     Hash TEXT NOT NULL,
@@ -780,40 +808,71 @@ CREATE TABLE IF NOT EXISTS ClipFormats(
     Format TEXT NOT NULL,
     Data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS IX_ClipFormats_ClipId ON ClipFormats(ClipId);
-PRAGMA user_version = 1;
+-- load or create the key here (see below)
+PRAGMA user_version = 2;
 ```
 It must be safe to call twice.
+
+Key: if `ClipKey` has a row, `Unprotect` it; a `CryptographicException`, or a result that isn't 32 bytes, →
+`KeyUnavailableException` (*"Windows couldn't unlock the clipboard history's key."* / *"The clipboard history's key is
+damaged."*). No row but `Clips` has rows → `KeyUnavailableException` (*"The clipboard history's key is missing."*);
+never make a new key for existing clips. Otherwise create a key and insert it, protected. An exception rolls the
+transaction back, so nothing changes.
+
+**`SetAsideDatabase() → string`**: clear the pool, then rename the database (and first its `-wal` file, if one is
+left) to `clips.locked-{local time yyyyMMdd-HHmmss}.db`; delete `-shm`. Returns the new path.
 
 History order = **SortOrder descending**. "Move to top" = set SortOrder to `(SELECT COALESCE(MAX(SortOrder),0)+1
 FROM Clips)`.
 
-**`Add(formats, thumbnail = null) → AddResult`:** throw `ArgumentException` if `formats` is empty. Compute the hash
-and `now`. In one transaction:
+**`Add(formats, thumbnail = null) → AddResult`:** throw `ArgumentException` if `formats` is empty. Compute the
+hash (`cipher.KeyedHash(ComputeHash(formats))`) and `now`. In one transaction:
 - If `SELECT Id FROM Clips WHERE Hash = $hash LIMIT 1` finds a row → `UPDATE Clips SET SortOrder = (max+1),
   LastUsedUtc = $now WHERE Id = $id`; commit; return `(existingId, IsNew: false)`. A duplicate keeps its old
   description and formats.
 - Else `INSERT INTO Clips(SortOrder, CreatedUtc, LastUsedUtc, Kind, Text, Description, ImageWidth, ImageHeight,
-  Hash, Thumbnail) VALUES((max+1), $now, $now, $kind, $text, NULL, $width, $height, $hash, $thumbnail)`, where
-  `text = GetPlainText`, `kind = GetKind` and the size comes from `GetImageSize`. Then `SELECT last_insert_rowid()`.
-  Insert each format **in the given order** into ClipFormats (ClipId, Format, Data). Commit and return
+  Hash, Thumbnail) VALUES((max+1), $now, $now, $kind, NULL, NULL, $width, $height, $hash, NULL)`, where
+  `kind = GetKind` and the size comes from `GetImageSize`. Then `SELECT last_insert_rowid()`, and `UPDATE` the row
+  with the encrypted `Text` (`GetPlainText`) and `Thumbnail`: they are tied to the Id, which is only known now.
+  Insert each format **in the given order** into ClipFormats (ClipId, Format, encrypted Data). Commit and return
   `(id, IsNew: true)`.
 
 **`GetAll()`**: `SELECT Id, Kind, Text, Description, ImageWidth, ImageHeight, Thumbnail, CreatedUtc, LastUsedUtc,
 EXISTS(SELECT 1 FROM ClipFormats f WHERE f.ClipId = Clips.Id AND f.Format NOT IN ('CF_UNICODETEXT', 'CF_TEXT'))
 FROM Clips ORDER BY SortOrder DESC` → `ClipSummary` list (nullable columns become null; times via
 `DateTimeOffset.FromUnixTimeMilliseconds`; the last column → `HasOtherFormats = value != 0`). The `EXISTS`
-reads only format names, never the data, and needs no schema change.
+reads only format names, never the data. Text, Description and Thumbnail are decrypted; if any of them fails with
+`CryptographicException`, that clip gets null text and thumbnail and the description `UnreadableClipDescription` =
+`"(This clip is damaged and can't be read)"`, so one damaged clip doesn't hide the rest and can be deleted.
 **`Get(id)`**: same select `WHERE Id = $id`, first or null.
 **`GetFormats(id)`**: `SELECT Format, Data FROM ClipFormats WHERE ClipId = $id ORDER BY Id` (original clipboard
-order).
+order), Data decrypted; damaged data throws `CryptographicException`.
 **`MoveToTop(id)`**: SortOrder = max+1, LastUsedUtc = now.
 **`Delete(id) → bool`**: `DELETE FROM Clips WHERE Id = $id`; true if a row was deleted (formats cascade away).
-**`SetDescription(id, text)`**: store `text.Trim()`, or NULL when null or whitespace.
+**`SetDescription(id, text)`**: store `text.Trim()` encrypted, or NULL when null or whitespace.
 **`ApplyRetention(int maxEntries, int? expireAfterDays) → int`**: throw if `maxEntries < 0`. In one transaction:
 `DELETE FROM Clips WHERE Id NOT IN (SELECT Id FROM Clips ORDER BY SortOrder DESC LIMIT $max)`; then, if days is
 set, `DELETE FROM Clips WHERE LastUsedUtc < $cutoff` with `cutoff = now - days`. Return the total number of
 deleted Clips rows.
 **`Count()`**: `SELECT COUNT(*) FROM Clips`.
+
+#### 6.5.1 `ClipCipher` and the key
+
+- `IKeyProtector { byte[] Protect(byte[] key); byte[] Unprotect(byte[] protectedKey); }`. `DpapiKeyProtector` calls
+  `ProtectedData.Protect/Unprotect(data, optionalEntropy: null, DataProtectionScope.CurrentUser)`. `ProtectedData`
+  is part of the .NET Desktop Runtime: **no extra package**, no admin rights.
+- `KeyUnavailableException(string message, Exception? innerException = null) : Exception`.
+- `ClipCipher(byte[] key)`: `KeySize` = 32, else `ArgumentException`. Derives two 32-byte keys with
+  `HKDF.DeriveKey(SHA256, key, 32, info: …)`, no salt, info = UTF-8 `"NetClipboardV2 clip encryption"` and
+  `"NetClipboardV2 duplicate check"`. `static CreateKey()` = `RandomNumberGenerator.GetBytes(32)`.
+- `Encrypt(byte[] data, string context)`: AES-256-GCM → nonce (12 bytes, **new and random every time**) + tag (16) +
+  encrypted data. The UTF-8 context is the associated data.
+- `Decrypt(byte[] encrypted, string context)`: the reverse. Shorter than 28 bytes, changed data, another key or
+  another context → `CryptographicException`.
+- `KeyedHash(string hash)`: uppercase hex of HMAC-SHA256(duplicate-check key, UTF-8 of `hash`). A plain SHA-256
+  would let anyone who can read the file check whether a guessed text is in the history.
+- Contexts: `Text:{clipId}`, `Description:{clipId}`, `Thumbnail:{clipId}`, `Format:{clipId}:{format name}`. Text is
+  encrypted as UTF-8. A value copied to another clip or column is therefore rejected.
 
 ### 6.6 `ClipSearch`
 
@@ -1218,7 +1277,7 @@ focuses the box and selects all), `public string Description => DescriptionBox.T
 
 ## 9. Tests (NUnit 4, constraint model `Assert.That`)
 
-Namespace `NetClipboardV2.Tests`; `using NetClipboardV2.Core;`. Run with `dotnet test`. **47 tests** in total
+Namespace `NetClipboardV2.Tests`; `using NetClipboardV2.Core;`. Run with `dotnet test`. **63 tests** in total
 (`[TestCase]` rows count separately).
 
 ### 9.1 `TestData.cs` helpers
@@ -1300,6 +1359,29 @@ because pooled connections lock the file.)
   `(1000, null)` → 0; `(1000, 7)` → 1; only the recent one is left.
 - `ApplyRetention_UsingAClipResetsItsExpiry`: add, +10 days, `MoveToTop`, then `(1000, 7)` → 0.
 
+**ClipCipherTests** (a cipher with a random key; data = UTF-8 "some secret text")
+- `EncryptThenDecrypt_ReturnsTheOriginal` (also for empty data).
+- `Encrypt_SameDataTwiceGivesDifferentResults`: both the nonces (first 12 bytes) and the encrypted data differ.
+- `Decrypt_RejectsChangedByte`: 3 cases, flip a bit in byte 0 (nonce), 12 (tag), 28 (data) → `CryptographicException`.
+- `Decrypt_RejectsOtherContextOtherKeyAndShortValue`: the short value is the first 27 bytes.
+- `KeyedHash_DependsOnTheKey`: same key → same result; another key → different.
+- `DpapiKeyProtector_UnlocksItsOwnKeyAndRejectsDamage`: uses the real DPAPI; flip a bit in the last byte → throws.
+
+**ClipStoreEncryptionTests** (a temp folder as in ClipStoreTests, the real clock and the real DPAPI)
+- `SavedFiles_ContainNoReadableClipContents`: save text, RTF, a thumbnail and a description, then search all files
+  except `-shm`, both while the store is open and after `ClearAllPools()`, for each secret and for the plain
+  `ComputeHash` value, in UTF-8 and UTF-16 → not found. `CF_UNICODETEXT` **is** found, which proves the search works.
+- `ReopenedStore_ReadsClipsAndStillFindsDuplicates`: non-ASCII text and description, thumbnail, format bytes.
+- `Initialize_DeletesUnencryptedHistoryOnce`: a hand-made version 1 database → true, count 0, old text gone from the
+  files; add a clip; a second store's `Initialize()` → false and the clip is still there.
+- `Initialize_KeepsEncryptedHistoryWhoseVersionWasSetBack`: set `user_version = 1` → false, clip still readable.
+- `Initialize_RefusesHistoryFromNewerVersion`: `user_version = 99` → `InvalidOperationException`, file still there.
+- `LockedKey_ChangesNothingUntilSetAside`: a protector that always throws → `KeyUnavailableException`, and the history
+  still opens with the real one. After `SetAsideDatabase()` a new store is empty, and the renamed file still opens.
+- `MissingKey_IsNotReplacedWhileClipsExist`: delete the `ClipKey` row → `KeyUnavailableException`.
+- `DamagedClip_IsShownAsUnreadableAndCanBeDeleted`: copy one clip's encrypted text and data to another → that clip has
+  null text and the "damaged" title, `GetFormats` throws, `Delete` works, and the other clip is unaffected.
+
 **ClipSearchTests** (fixtures: a Text clip "Invoice 2026-001 for ACME Ltd"; an Image clip with the description
 "Team photo")
 - `BlankQuery_MatchesEverything` (null / "" / "   ", Regex mode).
@@ -1376,6 +1458,9 @@ once you've typed in the popup) answer "no" to `WM_QUERYENDSESSION`. Fix, all th
 - Never show an error dialog while `IsExiting` is true (§5.1 step 1). This also covers tray **Exit**, which
   goes through the same WPF shutdown code.
 
+**P15. Never reuse a GCM nonce with the same key** (§6.5.1). Make a new random one for every `Encrypt` call, also when
+changing an existing value such as a description. Reuse leaks information about the contents and allows forgeries.
+
 ---
 
 ## 11. Build, run, install
@@ -1391,6 +1476,7 @@ Data lives in `%LOCALAPPDATA%\NetClipboardV2\` (`clips.db`, `settings.json`, `lo
 
 ### Known limits (expected, not bugs)
 
+- Encryption doesn't stop programs running as the user, or a determined administrator of the PC or its domain.
 - Pasting into apps running as administrator doesn't work (Windows blocks input from a normal app into an
   elevated one).
 - Browsers and Electron apps often don't expose their caret, so the popup opens at the mouse pointer.
@@ -1400,7 +1486,7 @@ Data lives in `%LOCALAPPDATA%\NetClipboardV2\` (`clips.db`, `settings.json`, `lo
 
 ## 12. Acceptance checklist
 
-- [ ] `dotnet build` gives 0 warnings and 0 errors; `dotnet test` passes 47 tests.
+- [ ] `dotnet build` gives 0 warnings and 0 errors; `dotnet test` passes 63 tests.
 - [ ] Copying text, rich text (Word or Outlook), files (Explorer) and images (browser or Snipping Tool) creates
       clips; copying the same thing again moves it to the top without a new row.
 - [ ] Ctrl+` over Notepad opens a focused popup (blue title bar) at the caret; typing filters; Enter or
@@ -1416,4 +1502,5 @@ Data lives in `%LOCALAPPDATA%\NetClipboardV2\` (`clips.db`, `settings.json`, `lo
 - [ ] A second launch shows "already running"; Exit removes the tray icon and releases the hotkey.
 - [ ] With the app running (after typing in the popup at least once), restarting Windows doesn't list it as
       preventing the restart, and `log.txt` ends with `Windows is ending the session (…); exiting now.`
-- [ ] `log.txt` never contains clip contents.
+- [ ] `log.txt` never contains clip contents, and copied text can't be found in `clips.db` or `clips.db-wal`.
+- [ ] Starting on a history from a version without encryption deletes it and starts an empty one.

@@ -394,24 +394,132 @@ namespace NetClipboardV2.Core
     }
 }
 
+// ---- ClipCipher.cs -------------------------------------------------------------------------------
+namespace NetClipboardV2.Core
+{
+    using System.Security.Cryptography;
+    using System.Text;
+
+    /// <summary>Encrypts the history's key so that it can be saved next to the history.</summary>
+    public interface IKeyProtector
+    {
+        byte[] Protect(byte[] key);
+
+        /// <summary>Throws <see cref="CryptographicException"/> when the key can't be unlocked.</summary>
+        byte[] Unprotect(byte[] protectedKey);
+    }
+
+    /// <summary>Protects the key with Windows DPAPI: only the same Windows account can unlock it. Needs no admin rights.</summary>
+    public sealed class DpapiKeyProtector : IKeyProtector
+    {
+        public byte[] Protect(byte[] key) =>
+            ProtectedData.Protect(key, optionalEntropy: null, DataProtectionScope.CurrentUser);
+
+        public byte[] Unprotect(byte[] protectedKey) =>
+            ProtectedData.Unprotect(protectedKey, optionalEntropy: null, DataProtectionScope.CurrentUser);
+    }
+
+    /// <summary>The saved history exists, but its key can't be unlocked, so the history can't be read.</summary>
+    public sealed class KeyUnavailableException(string message, Exception? innerException = null)
+        : Exception(message, innerException);
+
+    /// <summary>
+    /// Encrypts values with AES-256-GCM. Each encrypted value is: nonce (12 bytes), tag (16 bytes), encrypted data.
+    /// The nonce is new and random every time; it isn't secret, but must never repeat with the same key.
+    /// </summary>
+    public sealed class ClipCipher
+    {
+        public const int KeySize = 32;
+        private const int NonceSize = 12;
+        private const int TagSize = 16;
+
+        private readonly byte[] _encryptionKey;
+        private readonly byte[] _hashKey;
+
+        public ClipCipher(byte[] key)
+        {
+            if (key.Length != KeySize)
+            {
+                throw new ArgumentException($"The key must be {KeySize} bytes.", nameof(key));
+            }
+
+            // Separate keys for the two jobs, both derived from the one saved key.
+            _encryptionKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, key, KeySize, info: "NetClipboardV2 clip encryption"u8.ToArray());
+            _hashKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, key, KeySize, info: "NetClipboardV2 duplicate check"u8.ToArray());
+        }
+
+        public static byte[] CreateKey() => RandomNumberGenerator.GetBytes(KeySize);
+
+        /// <param name="data">What to encrypt.</param>
+        /// <param name="context">Where the value belongs, e.g. "Text:12". Decrypting needs the same context, so a
+        /// value moved to another clip or column is rejected.</param>
+        public byte[] Encrypt(byte[] data, string context)
+        {
+            var result = new byte[NonceSize + TagSize + data.Length];
+            var nonce = result.AsSpan(0, NonceSize);
+            RandomNumberGenerator.Fill(nonce);
+            using var aes = new AesGcm(_encryptionKey, TagSize);
+            aes.Encrypt(nonce, data, result.AsSpan(NonceSize + TagSize), result.AsSpan(NonceSize, TagSize), Encoding.UTF8.GetBytes(context));
+            return result;
+        }
+
+        /// <summary>Throws <see cref="CryptographicException"/> if the value was changed, damaged or encrypted with another key.</summary>
+        public byte[] Decrypt(byte[] encrypted, string context)
+        {
+            if (encrypted.Length < NonceSize + TagSize)
+            {
+                throw new CryptographicException("The encrypted value is too short.");
+            }
+
+            var data = new byte[encrypted.Length - NonceSize - TagSize];
+            using var aes = new AesGcm(_encryptionKey, TagSize);
+            aes.Decrypt(encrypted.AsSpan(0, NonceSize), encrypted.AsSpan(NonceSize + TagSize), encrypted.AsSpan(NonceSize, TagSize),
+                data, Encoding.UTF8.GetBytes(context));
+            return data;
+        }
+
+        /// <summary>
+        /// Turns a clip's hash into one that only this key can produce. A plain hash would let anyone who
+        /// can read the database check whether a guessed text is in the history.
+        /// </summary>
+        public string KeyedHash(string hash) =>
+            Convert.ToHexString(HMACSHA256.HashData(_hashKey, Encoding.UTF8.GetBytes(hash)));
+    }
+}
+
 // ---- ClipStore.cs --------------------------------------------------------------------------------
 namespace NetClipboardV2.Core
 {
+    using System.IO;
+    using System.Security.Cryptography;
+    using System.Text;
     using Microsoft.Data.Sqlite;
 
     /// <summary>
     /// Saves clips in a SQLite database: one row per clip in Clips, and its raw format bytes in ClipFormats.
     /// History order is the SortOrder column (highest first); a clip moves to the top by getting a new, higher value.
+    /// Everything that shows what was copied (text, description, thumbnail, format data) is encrypted before it
+    /// reaches SQLite. The key is in the ClipKey table, itself encrypted by <see cref="IKeyProtector"/>.
+    /// Dates, kind, image size and format names are not encrypted.
     /// </summary>
     public sealed class ClipStore
     {
-        private const int SchemaVersion = 1;
+        private const int UnencryptedSchemaVersion = 1;
+        private const int SchemaVersion = 2;
 
+        /// <summary>Shown instead of the text of a clip that can't be decrypted, so that it can still be deleted.</summary>
+        public const string UnreadableClipDescription = "(This clip is damaged and can't be read)";
+
+        private readonly string _databasePath;
         private readonly string _connectionString;
         private readonly TimeProvider _time;
+        private readonly IKeyProtector _keyProtector;
+        private ClipCipher? _cipher;
 
-        public ClipStore(string databasePath, TimeProvider? time = null)
+        public ClipStore(string databasePath, TimeProvider? time = null, IKeyProtector? keyProtector = null)
         {
+            _databasePath = databasePath;
+            _keyProtector = keyProtector ?? new DpapiKeyProtector();
             _connectionString = new SqliteConnectionStringBuilder
             {
                 DataSource = databasePath,
@@ -421,21 +529,33 @@ namespace NetClipboardV2.Core
             _time = time ?? TimeProvider.System;
         }
 
-        /// <summary>Creates the database and tables if they don't exist yet.</summary>
-        public void Initialize()
+        private ClipCipher Cipher => _cipher ?? throw new InvalidOperationException("Call Initialize first.");
+
+        /// <summary>
+        /// Creates the database, tables and key if they don't exist yet, and unlocks the key. A history saved by a
+        /// version without encryption is deleted first. Returns true if that happened.
+        /// </summary>
+        /// <exception cref="KeyUnavailableException">The history's key can't be unlocked. Nothing was changed.</exception>
+        public bool Initialize()
         {
+            var deletedUnencrypted = DeleteUnencryptedDatabase();
+
             using var connection = Open();
             Execute(connection, "PRAGMA auto_vacuum = FULL;"); // only takes effect on a new, empty database
             Execute(connection, "PRAGMA journal_mode = WAL;");
+            using var transaction = connection.BeginTransaction();
             Execute(connection, """
+                CREATE TABLE IF NOT EXISTS ClipKey(
+                    Id INTEGER PRIMARY KEY CHECK (Id = 1),
+                    ProtectedKey BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS Clips(
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     SortOrder INTEGER NOT NULL,
                     CreatedUtc INTEGER NOT NULL,
                     LastUsedUtc INTEGER NOT NULL,
                     Kind INTEGER NOT NULL,
-                    Text TEXT NULL,
-                    Description TEXT NULL,
+                    Text BLOB NULL,
+                    Description BLOB NULL,
                     ImageWidth INTEGER NULL,
                     ImageHeight INTEGER NULL,
                     Hash TEXT NOT NULL,
@@ -449,7 +569,91 @@ namespace NetClipboardV2.Core
                     Data BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS IX_ClipFormats_ClipId ON ClipFormats(ClipId);
                 """);
+            _cipher = new ClipCipher(LoadOrCreateKey(connection));
             Execute(connection, $"PRAGMA user_version = {SchemaVersion};");
+            transaction.Commit();
+            return deletedUnencrypted;
+        }
+
+        /// <summary>
+        /// Renames the database so that <see cref="Initialize"/> can start a new one. For a history whose key
+        /// can't be unlocked. Returns the new path.
+        /// </summary>
+        public string SetAsideDatabase()
+        {
+            CloseConnections();
+            var newPath = Path.Combine(Path.GetDirectoryName(_databasePath)!,
+                $"{Path.GetFileNameWithoutExtension(_databasePath)}.locked-{_time.GetLocalNow():yyyyMMdd-HHmmss}.db");
+
+            // SQLite normally removes its -wal file itself; if one is left, it belongs with the old database.
+            if (File.Exists(_databasePath + "-wal"))
+            {
+                File.Move(_databasePath + "-wal", newPath + "-wal");
+            }
+
+            File.Delete(_databasePath + "-shm");
+            File.Move(_databasePath, newPath);
+            return newPath;
+        }
+
+        private bool DeleteUnencryptedDatabase()
+        {
+            if (!File.Exists(_databasePath))
+            {
+                return false;
+            }
+
+            using (var connection = Open())
+            {
+                var version = Convert.ToInt32(Scalar(connection, "PRAGMA user_version"));
+                if (version > SchemaVersion)
+                {
+                    throw new InvalidOperationException("The clipboard history was saved by a newer version of this app.");
+                }
+
+                // Also check for a key: an old build that opens a new database sets its version back to 1.
+                var hasKey = Scalar(connection, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ClipKey'") is not null;
+                if (version != UnencryptedSchemaVersion || hasKey)
+                {
+                    return false;
+                }
+            }
+
+            CloseConnections();
+            File.Delete(_databasePath + "-wal");
+            File.Delete(_databasePath + "-shm");
+            File.Delete(_databasePath);
+            return true;
+        }
+
+        private byte[] LoadOrCreateKey(SqliteConnection connection)
+        {
+            if (Scalar(connection, "SELECT ProtectedKey FROM ClipKey WHERE Id = 1") is byte[] protectedKey)
+            {
+                byte[] savedKey;
+                try
+                {
+                    savedKey = _keyProtector.Unprotect(protectedKey);
+                }
+                catch (CryptographicException ex)
+                {
+                    throw new KeyUnavailableException("Windows couldn't unlock the clipboard history's key.", ex);
+                }
+
+                return savedKey.Length == ClipCipher.KeySize
+                    ? savedKey
+                    : throw new KeyUnavailableException("The clipboard history's key is damaged.");
+            }
+
+            // Never make a new key for clips that were encrypted with a lost one.
+            if (Scalar(connection, "SELECT 1 FROM Clips LIMIT 1") is not null)
+            {
+                throw new KeyUnavailableException("The clipboard history's key is missing.");
+            }
+
+            var key = ClipCipher.CreateKey();
+            Execute(connection, "INSERT INTO ClipKey(Id, ProtectedKey) VALUES(1, $key)", ("$key", _keyProtector.Protect(key)));
+            return key;
         }
 
         /// <summary>
@@ -463,7 +667,7 @@ namespace NetClipboardV2.Core
                 throw new ArgumentException("A clip needs at least one format.", nameof(formats));
             }
 
-            var hash = ClipContent.ComputeHash(formats);
+            var hash = Cipher.KeyedHash(ClipContent.ComputeHash(formats));
             var now = _time.GetUtcNow().ToUnixTimeMilliseconds();
 
             using var connection = Open();
@@ -484,21 +688,25 @@ namespace NetClipboardV2.Core
             var kind = ClipContent.GetKind(formats);
             Execute(connection, """
                 INSERT INTO Clips(SortOrder, CreatedUtc, LastUsedUtc, Kind, Text, Description, ImageWidth, ImageHeight, Hash, Thumbnail)
-                VALUES((SELECT COALESCE(MAX(SortOrder), 0) + 1 FROM Clips), $now, $now, $kind, $text, NULL, $width, $height, $hash, $thumbnail)
+                VALUES((SELECT COALESCE(MAX(SortOrder), 0) + 1 FROM Clips), $now, $now, $kind, NULL, NULL, $width, $height, $hash, NULL)
                 """,
                 ("$now", now),
                 ("$kind", (int)kind),
-                ("$text", ClipContent.GetPlainText(formats)),
                 ("$width", size?.Width),
                 ("$height", size?.Height),
-                ("$hash", hash),
-                ("$thumbnail", thumbnail));
+                ("$hash", hash));
             var id = (long)Scalar(connection, "SELECT last_insert_rowid()")!;
+
+            // Encrypted values are tied to the clip's Id, which is only known now.
+            Execute(connection, "UPDATE Clips SET Text = $text, Thumbnail = $thumbnail WHERE Id = $id",
+                ("$text", EncryptText(ClipContent.GetPlainText(formats), TextContext(id))),
+                ("$thumbnail", thumbnail is null ? null : Cipher.Encrypt(thumbnail, ThumbnailContext(id))),
+                ("$id", id));
 
             foreach (var format in formats)
             {
                 Execute(connection, "INSERT INTO ClipFormats(ClipId, Format, Data) VALUES($id, $format, $data)",
-                    ("$id", id), ("$format", format.Format), ("$data", format.Data));
+                    ("$id", id), ("$format", format.Format), ("$data", Cipher.Encrypt(format.Data, FormatContext(id, format.Format))));
             }
 
             transaction.Commit();
@@ -524,6 +732,7 @@ namespace NetClipboardV2.Core
         }
 
         /// <summary>The clip's saved formats, in the order they were on the clipboard.</summary>
+        /// <exception cref="CryptographicException">The saved data is damaged and can't be decrypted.</exception>
         public IReadOnlyList<ClipFormatData> GetFormats(long id)
         {
             using var connection = Open();
@@ -534,7 +743,8 @@ namespace NetClipboardV2.Core
             var formats = new List<ClipFormatData>();
             while (reader.Read())
             {
-                formats.Add(new ClipFormatData(reader.GetString(0), (byte[])reader.GetValue(1)));
+                var format = reader.GetString(0);
+                formats.Add(new ClipFormatData(format, Cipher.Decrypt(reader.GetFieldValue<byte[]>(1), FormatContext(id, format))));
             }
 
             return formats;
@@ -561,7 +771,8 @@ namespace NetClipboardV2.Core
         {
             using var connection = Open();
             Execute(connection, "UPDATE Clips SET Description = $description WHERE Id = $id",
-                ("$description", string.IsNullOrWhiteSpace(description) ? null : description.Trim()), ("$id", id));
+                ("$description", EncryptText(string.IsNullOrWhiteSpace(description) ? null : description.Trim(), DescriptionContext(id))),
+                ("$id", id));
         }
 
         /// <summary>
@@ -600,21 +811,38 @@ namespace NetClipboardV2.Core
             + "EXISTS(SELECT 1 FROM ClipFormats f WHERE f.ClipId = Clips.Id AND f.Format NOT IN ('"
             + ClipFormatNames.UnicodeText + "', '" + ClipFormatNames.Text + "')) FROM Clips";
 
-        private static List<ClipSummary> ReadSummaries(SqliteCommand command)
+        private List<ClipSummary> ReadSummaries(SqliteCommand command)
         {
             using var reader = command.ExecuteReader();
             var clips = new List<ClipSummary>();
             while (reader.Read())
             {
+                var id = reader.GetInt64(0);
+                string? text = null;
+                string? description;
+                byte[]? thumbnail = null;
+                try
+                {
+                    text = DecryptText(reader, 2, TextContext(id));
+                    description = DecryptText(reader, 3, DescriptionContext(id));
+                    thumbnail = Decrypt(reader, 6, ThumbnailContext(id));
+                }
+                catch (CryptographicException)
+                {
+                    // One damaged clip must not hide the rest of the history.
+                    text = null;
+                    description = UnreadableClipDescription;
+                }
+
                 clips.Add(new ClipSummary
                 {
-                    Id = reader.GetInt64(0),
+                    Id = id,
                     Kind = (ClipKind)reader.GetInt32(1),
-                    Text = reader.IsDBNull(2) ? null : reader.GetString(2),
-                    Description = reader.IsDBNull(3) ? null : reader.GetString(3),
+                    Text = text,
+                    Description = description,
                     ImageWidth = reader.IsDBNull(4) ? null : reader.GetInt32(4),
                     ImageHeight = reader.IsDBNull(5) ? null : reader.GetInt32(5),
-                    Thumbnail = reader.IsDBNull(6) ? null : (byte[])reader.GetValue(6),
+                    Thumbnail = thumbnail,
                     CreatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)),
                     LastUsedUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8)),
                     HasOtherFormats = reader.GetInt64(9) != 0,
@@ -622,6 +850,30 @@ namespace NetClipboardV2.Core
             }
 
             return clips;
+        }
+
+        private static string TextContext(long clipId) => $"Text:{clipId}";
+
+        private static string DescriptionContext(long clipId) => $"Description:{clipId}";
+
+        private static string ThumbnailContext(long clipId) => $"Thumbnail:{clipId}";
+
+        private static string FormatContext(long clipId, string format) => $"Format:{clipId}:{format}";
+
+        private byte[]? EncryptText(string? text, string context) =>
+            text is null ? null : Cipher.Encrypt(Encoding.UTF8.GetBytes(text), context);
+
+        private byte[]? Decrypt(SqliteDataReader reader, int column, string context) =>
+            reader.IsDBNull(column) ? null : Cipher.Decrypt(reader.GetFieldValue<byte[]>(column), context);
+
+        private string? DecryptText(SqliteDataReader reader, int column, string context) =>
+            Decrypt(reader, column, context) is { } data ? Encoding.UTF8.GetString(data) : null;
+
+        /// <summary>Closes the pooled connections, so that the database file can be renamed or deleted.</summary>
+        private void CloseConnections()
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            SqliteConnection.ClearPool(connection);
         }
 
         private SqliteConnection Open()
@@ -2665,6 +2917,7 @@ namespace NetClipboardV2.Views
 namespace NetClipboardV2
 {
     using System.IO;
+    using System.Security.Cryptography;
     using System.Windows;
     using System.Windows.Threading;
     using NetClipboardV2.Core;
@@ -2727,7 +2980,8 @@ namespace NetClipboardV2
             {
                 Start();
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException
+                or InvalidOperationException or CryptographicException)
             {
                 Log.Error("Startup failed", ex);
                 MessageBox.Show($"NetClipboardV2 couldn't start:\n\n{ex.Message}", AppName, MessageBoxButton.OK, MessageBoxImage.Error);
@@ -2793,7 +3047,12 @@ namespace NetClipboardV2
             }
 
             Store = new ClipStore(Path.Combine(DataDirectory, "clips.db"));
-            Store.Initialize();
+            if (!OpenHistory())
+            {
+                ExitApp("the history's key couldn't be unlocked");
+                return;
+            }
+
             ApplyRetention();
 
             _messages = new MessageWindow();
@@ -2830,6 +3089,42 @@ namespace NetClipboardV2
             if (firstRun)
             {
                 _tray.ShowBalloon("NetClipboardV2 is running", $"Copy things as usual. Press {hotkey} to open your clipboard history.");
+            }
+        }
+
+        /// <summary>
+        /// Opens the saved history. If its key can't be unlocked, asks whether to start a new one; the old one is
+        /// renamed, never deleted. Returns false when the user chooses to exit instead.
+        /// </summary>
+        private bool OpenHistory()
+        {
+            try
+            {
+                if (Store.Initialize())
+                {
+                    Log.Info("Deleted the old, unencrypted history and started a new, encrypted one.");
+                }
+
+                return true;
+            }
+            catch (KeyUnavailableException ex)
+            {
+                Log.Error("Couldn't unlock the clipboard history", ex);
+                var answer = MessageBox.Show(
+                    $"Your saved clipboard history can't be read. {ex.Message}\n\n"
+                    + "This can happen after an administrator resets your password, or if the history came from another PC or "
+                    + "Windows account. On a work PC it can be temporary: try connecting to your company network and signing in again.\n\n"
+                    + "Start a new history? The old one is renamed and kept.\n\n"
+                    + "Yes: start a new history\nNo: exit and change nothing",
+                    AppName, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                if (answer != MessageBoxResult.Yes)
+                {
+                    return false;
+                }
+
+                Log.Info($"Kept the locked history as {Path.GetFileName(Store.SetAsideDatabase())}; starting a new one.");
+                Store.Initialize();
+                return true;
             }
         }
 
@@ -2874,7 +3169,18 @@ namespace NetClipboardV2
                 return;
             }
 
-            var formats = Store.GetFormats(clip.Id);
+            IReadOnlyList<ClipFormatData> formats;
+            try
+            {
+                formats = Store.GetFormats(clip.Id);
+            }
+            catch (CryptographicException ex)
+            {
+                Log.Error($"Couldn't decrypt clip {clip.Id}", ex);
+                _tray?.ShowBalloon("Couldn't paste", "This clip is damaged and can't be read.", warning: true);
+                return;
+            }
+
             if (formats.Count == 0)
             {
                 return;
