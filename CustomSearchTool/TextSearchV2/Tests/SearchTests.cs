@@ -230,6 +230,91 @@ public sealed class SearchTests
     }
 
     [Test]
+    public void WindowsCloudMetadata()
+    {
+        const FileAttributes reparse = FileAttributes.ReparsePoint;
+        const uint cloud = 0x9000001A;
+        foreach (var flag in new[] { FileAttributes.Offline, (FileAttributes)0x40000, (FileAttributes)0x400000 })
+        {
+            Assert.That(FileAccessPolicy.Classify(flag, 0), Is.EqualTo(FileAvailability.OnlineOnly));
+            Assert.That(FileAccessPolicy.Classify(reparse | flag, cloud), Is.EqualTo(FileAvailability.OnlineOnly));
+        }
+        foreach (uint variant in Enumerable.Range(0, 16).Select(i => (uint)i << 12))
+        {
+            var folder = reparse | FileAttributes.Directory | (FileAttributes)0x400000;
+            Assert.That(FileAccessPolicy.Classify(folder, cloud | variant), Is.EqualTo(FileAvailability.Local));
+        }
+        // Pinning is a preference, not a measurement of local data.
+        const uint hydrated = 0x9000201A;
+        Assert.That(FileAccessPolicy.Classify(reparse | (FileAttributes)0x100000, hydrated), Is.EqualTo(FileAvailability.Local));
+        Assert.That(FileAccessPolicy.Classify(reparse, cloud), Is.EqualTo(FileAvailability.OnlineOnly));
+        Assert.That(FileAccessPolicy.Classify(reparse | (FileAttributes)0x80000 | FileAttributes.Offline, cloud),
+            Is.EqualTo(FileAvailability.OnlineOnly));
+        foreach (uint tag in new uint[] { 0xA0000003, 0xA000000C, 0x9000001C, 0 })
+        {
+            Assert.That(FileAccessPolicy.Classify(reparse | FileAttributes.Directory, tag), Is.EqualTo(FileAvailability.Link));
+            Assert.That(FileAccessPolicy.Classify(reparse, tag), Is.EqualTo(FileAvailability.Link));
+        }
+    }
+
+    [Test]
+    public async Task OfflineNamesRemainSearchableWithoutOpeningFiles()
+    {
+        var remote = Write(Path.Combine("sub", "online.cs"), "needle");
+        Write("local.cs", "needle");
+        Write("not-matched.txt", "needle");
+        File.SetAttributes(remote, FileAttributes.Offline);
+        try
+        {
+            // A mistaken content or preview open would fail with a sharing violation.
+            using var locked = File.Open(remote, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var query = new Query(root, "*.cs");
+            using var names = new SearchRun(query, 2);
+            var results = new ConcurrentBag<Result>();
+            await names.ExecuteAsync((item, _) => { results.Add(item); return ValueTask.CompletedTask; });
+            Assert.That(results, Has.Count.EqualTo(2));
+            Assert.That(results, Does.Contain(new Result(remote, null)));
+            Assert.That(names.Scanned + names.CloudSkipped + names.Errors, Is.Zero);
+            using var content = new SearchRun(query with { Content = "needle" }, 2);
+            await content.ExecuteAsync((_, _) => ValueTask.CompletedTask);
+            Assert.That(content.Checked, Is.EqualTo(3));
+            Assert.That(content.Scanned, Is.EqualTo(1));
+            Assert.That(content.Found, Is.EqualTo(1));
+            Assert.That(content.CloudSkipped, Is.EqualTo(1));
+            Assert.That(content.Errors + content.Binary + content.Links, Is.Zero);
+            var preview = TextSearch.Load(remote, null, false, default);
+            Assert.That(preview.Availability, Is.EqualTo(FileAvailability.OnlineOnly));
+            Assert.That(preview.Text, Is.Empty);
+            Assert.That(preview.Hits, Is.Empty);
+            Assert.That(preview.Notice, Does.Contain("Online-only"));
+        }
+        finally { File.SetAttributes(remote, FileAttributes.Normal); }
+    }
+
+    [Test]
+    public async Task ExplicitFileAndChangedAvailability()
+    {
+        var file = Write("single.cs", "needle");
+        var query = new Query(file, "*.cs", "needle");
+        Assert.That((await Search(query)).Single().Hits, Is.EqualTo(1));
+        var expr = new Expression("needle", MatchMode.PlainText, false);
+        File.SetAttributes(file, FileAttributes.Offline);
+        try
+        {
+            Assert.That(TextSearch.Load(file, expr, false, default).Availability, Is.EqualTo(FileAvailability.OnlineOnly));
+            Assert.That(FileAccessPolicy.Inspect(file), Is.EqualTo(FileAvailability.OnlineOnly));
+            using var run = new SearchRun(query, 1);
+            await run.ExecuteAsync((_, _) => ValueTask.CompletedTask);
+            Assert.That(run.CloudSkipped, Is.EqualTo(1));
+            Assert.That(run.Found + run.Errors + run.Scanned, Is.Zero);
+            Assert.That(await Search(query with { Names = "*.xml" }), Is.Empty);
+        }
+        finally { File.SetAttributes(file, FileAttributes.Normal); }
+        Assert.That(TextSearch.Load(file, expr, false, default).Hits, Has.Count.EqualTo(1));
+        Assert.That(FileAccessPolicy.Inspect(file), Is.EqualTo(FileAvailability.Local));
+    }
+
+    [Test]
     public void PerUserPreferencesRoundTrip()
     {
         var path = Path.Combine(root, "sub", "prefs.json");

@@ -29,13 +29,21 @@ Extract the **entire** Windows x64 ZIP to a folder where you can run application
 
 Filename and content matching have independent case switches. Hits count non-overlapping occurrences per positive term. Different terms can overlap. The search and preview read separately, so a file changed during a search may show newer text in the preview.
 
+## OneDrive and synced SharePoint folders
+
+Cloud protection is always on. Leave **Containing text** empty to find online-only files by name. The application checks Windows file metadata before content search, automatic or manual preview, and opening a result in your editor. For online-only or partially downloaded files, it shows a notice instead of loading the preview. Make a file available locally through your sync client, wait for it to finish, then reselect it or run the search again.
+
+**Cloud skipped** counts filename candidates whose content could not be searched because Windows reported offline or incomplete data. Filename-only results and blocked previews do not increment this count. Availability check failures are reported separately. Locally available synced files remain searchable.
+
+Listing synced directories can fetch filenames and metadata. This protection depends on the sync provider's current Windows attributes and cloud placeholder state. It cannot guarantee zero network activity or control other programs, including File Explorer.
+
 ## Settings and limits
 
 - **Settings** controls 1–64 concurrent file-search workers, default 2, starting with the next search. Windows schedules them. This does not enforce CPU affinity or a CPU percentage.
 - The editor defaults to VS Code when found in its usual user or system location. Otherwise browse to an editor executable. For VS Code use `--goto "{file}:{line}:{column}"`. For Notepad++ use `-n{line} -c{column} "{file}"`. Other editors may accept only `"{file}"`. Position support depends on the editor.
 - Preferences, the 20 most recent distinct searches, named favorites and named exclusion filters are stored as plain JSON in `%LOCALAPPDATA%\TextSearchV3\settings.json`. The last criteria are restored at startup. Clear history through **History**. Favorites and saved filters are managed separately. No file contents or indexes are stored there.
 - Content matching is for UTF-8 and BOM-marked UTF-16/UTF-32 text. Binary detection is heuristic. Decoded control characters U+0000–0008 and U+FFFD cause a skip. Legacy encodings may be skipped. No Office, archive, PDF or OCR extraction.
-- Discovered directory reparse points are counted and skipped to avoid cycles. File access errors are reported. A line exceeding 16,777,216 characters produces an error for that file. Pause and stop are cooperative, so a pending filesystem operation may need to finish.
+- Search traverses ordinary folders and Windows Cloud Files directories. It skips junctions, directory symbolic links and other unrecognized directory reparse points. File links are never followed for content, preview or editor launch. File access errors are reported. A line exceeding 16,777,216 characters produces an error for that file. Pause and stop are cooperative, so a pending filesystem operation may need to finish.
 - The read-only preview is limited to 8 MiB and navigation to 50,000 hits. Larger files can still be searched. Use the external editor to view them. Zero-width regex matches position the caret but have no characters to color.
 
 ## Build and run tests

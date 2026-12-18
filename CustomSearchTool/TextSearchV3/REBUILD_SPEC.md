@@ -16,9 +16,9 @@
 | --- | --- | --- |
 | A | [Project](#2-project-and-environment), [contracts](#3-public-contracts) | Create the solution, two projects, app startup, empty main window and records. Restore and build. Check for a single generated WPF entry point. |
 | B | [Matching](#4-matching-rules), [scanner](#5-scanning-and-preview-data) | Implement the matcher and scanner. Exercise the expression cases and the hit coordinates in section 11. |
-| C | [Traversal](#6-search-execution), [settings](#7-settings-and-editor) | Implement the concurrent search and preferences. Complete all 34 non-window test cases. |
+| C | [Traversal](#6-search-execution), [settings](#7-settings-and-editor) | Implement the concurrent search and preferences. Complete all 37 non-window test cases. |
 | D | [Layout](#8-window-and-visual-design), [interactions](#9-window-behavior), [dialogs](#10-menus-and-dialogs) | Finish the XAML, single C# file and dialogs. Check each named control and event. |
-| E | [Tests](#11-executable-acceptance-tests) | Add the real-window test. Run all 35 cases together in Release. Inspect the rendered UI. |
+| E | [Tests](#11-executable-acceptance-tests) | Add the real-window test. Run all 38 cases together in Release. Inspect the rendered UI. |
 | F | [Release](#12-build-and-package), [final review](#13-final-review) | Publish, include licenses and the guide, verify the ZIP and report results. |
 
 **Target experience.** Enter `*.cs`, `exception` and a directory, then press Enter. Rows arrive during a recursive scan. When the scan ends the first row is selected unless the user already selected one. The right pane shows its C# source, with a green highlight on `Exception` inside `InvalidOperationException`. F3 advances to the next occurrence. Ctrl+Enter opens the external editor at the caret. Every search uses the current files. There is no index.
@@ -93,8 +93,8 @@ Use the following identifiers and member order so the tests and persisted data a
 | Public type | Data in constructor order | Interpretation |
 | --- | --- | --- |
 | `Hit`, readonly record struct | int Line, int Column, int Length | Line and column start at 1. Column and length use UTF-16 code units. |
-| `Scan`, record | bool Matches, long Count, bool Binary default false | Count can be zero for a qualifying negative query. |
-| `Preview`, record | string Text, List of Hit named Hits, string Notice | Empty string means no notice. |
+| `Scan`, record | bool Matches, long Count, bool Binary default false, FileAvailability Availability default Local | Count can be zero for a qualifying negative query. |
+| `Preview`, record | string Text, List of Hit named Hits, string Notice, FileAvailability Availability default Local | Empty string means no notice. |
 | `Result`, record | string Path, nullable long Hits | Add computed string Name from the leaf filename and Folder from its parent directory. Null hits mean filename-only. |
 
 ### Callable surface
@@ -104,7 +104,7 @@ Use the following identifiers and member order so the tests and persisted data a
 | `Expression` | Constructor takes string value, MatchMode mode, bool sensitive. Read-only int Count. Provide three static helpers. Pattern(pattern, sensitive) returns a Regex, Glob(mask) a regex fragment, and Parts(list) a string array. |
 | `Expression` matching | IsMatch(text) returns bool. Check(text, bool[] flags) overwrites each flag. Accepts(flags) returns bool. Collect(text, int line, flags, nullable hit list, CancellationToken token) returns a long. Pass null for the list during scanning. |
 | `TextSearch`, static | Constants HitLimit = 50,000 and PreviewBytes = 8,388,608. File(path, Expression expr, bool sameLine, ManualResetEventSlim gate, CancellationToken token) returns Scan. Load(path, nullable Expression expr, bool sameLine, CancellationToken token) returns Preview. |
-| `SearchRun`, sealed and disposable | Constructor takes Query query and int workers. Expose Query, nullable Expression Content, bool SameLine, Paused and Cancelled. Read-only int Checked, Scanned, Binary, Excluded, Errors, Links, Found. Issues returns a string-array snapshot. Pause(), Resume(), Cancel(), Dispose(). |
+| `SearchRun`, sealed and disposable | Constructor takes Query query and int workers. Expose Query, nullable Expression Content, bool SameLine, Paused and Cancelled. Read-only int Checked, Scanned, Binary, CloudSkipped, Excluded, Errors, Links, Found. Issues returns a string-array snapshot. Pause(), Resume(), Cancel(), Dispose(). |
 | `SearchRun.ExecuteAsync` | Returns Task. Single argument is a callback accepting Result and CancellationToken and returning ValueTask. Multiple workers may call it concurrently. Await every call. |
 | `Preferences` | Six public read/write properties in section 7. Static Load(file) returns Preferences. Save(file) and Remember(Query item) return void. EditorCommand(file, int line, int column) returns ProcessStartInfo without starting it. |
 | `MainWindow` | Public default constructor and public overload taking string settingsFile. The overload must use only the supplied path for preferences. It is essential for the UI test. |
@@ -173,6 +173,21 @@ Reject invalid input before replacing a prior run. Use ArgumentException for the
 
 ## 5. Scanning and preview data
 
+### Always protect online-only content
+
+Cloud protection is permanent. No checkbox, preference, confirmation override or retry that opens an unknown file. Apply it to the search engine, automatic selection, manual preview and every external editor action. Filename matching uses only directory entries and still lists online-only files with blank Hits. Directory discovery can fetch names and metadata. Do not issue requests to download, pin or change the sync state of any file.
+
+Include a public `FileAvailability` enum (Local, OnlineOnly, Link) and static `FileAccessPolicy` in the scanning region. Use Windows metadata, never assumptions about path names or extensions. The rules below describe .NET interop with the Windows SDK. They require no extra NuGet dependency.
+
+1. `Inspect(path)` resolves the absolute path. For drive/share roots permit enumeration. Otherwise use Unicode `FindFirstFileW` on the exact path, with extended drive or UNC syntax for long paths, and release the search handle with `FindClose`. A failed lookup is an IOException. WIN32_FIND_DATAW is 592 bytes with DWORD attributes at byte 0 and reparse tag (dwReserved0) at byte 36. This checks the entry before opening its data stream.
+2. `Classify(attributes, tag)` identifies a Windows cloud tag when clearing mask `0x0000F000` leaves `0x9000001A`. All 16 variants count. If ReparsePoint is present but this test fails, return Link. Never follow a junction, symbolic link or unknown reparse point for content. Ordinary and recognized cloud directories may be enumerated even when their contents are virtual. Classify their children individually.
+3. For files, Offline (`0x1000`), RecallOnOpen (`0x00040000` from directory enumeration) or RecallOnDataAccess (`0x00400000`) each mean OnlineOnly. An ordinary file without these markers is Local. A pinning preference alone cannot establish availability.
+4. For a cloud reparse file with none of those flags use `CfGetPlaceholderStateFromAttributeTag` in the Windows system library `CldApi.dll` with the attributes and tag. Invalid state (all bits set), missing placeholder bit (`0x01`) or unavailable API is an IOException. Partial (`0x10`) or partially on disk (`0x20`) means OnlineOnly. Otherwise the file is Local. On failure never fall back to reading the file.
+5. For both File and Load, check cancellation, then call Inspect immediately before opening. Only if Local, open the stream and recheck the actual handle with `GetFileInformationByHandleEx`, FileAttributeTagInfo (class 9, two DWORDs, 8 bytes) before reading any bytes. Mask off the RecallOnOpen bit for this second query because that bit can represent extended attributes outside directory enumeration. Dispose the stream on rejection or metadata failure. This reduces the risk of state changes while files are queued. A provider can still change state independently.
+6. Return a rejected Scan with zero count, Binary false and the specific blocked availability. A blocked Preview has empty text and hit list, the availability and one of these notices.
+   - OnlineOnly — `Online-only or partially downloaded. Make this file available locally, then select it again.`
+   - Link — `This link cannot be opened here. Select the original local file instead.`
+
 ### Streaming content scan
 
 Open existing files read-only with FileShare.ReadWrite and FileShare.Delete combined, sequential access, FileStream buffer size 1. Use a StreamReader with UTF-8 fallback, BOM detection enabled and a 4,096-byte buffer. Support UTF-8 with or without BOM and BOM-marked UTF-16 and UTF-32. There is no extension allowlist or legacy encoding retry.
@@ -218,7 +233,7 @@ process(line):
 
 ### Preview outcomes
 
-Read the selected file again using the run's original expression and scope. The file may have changed. Apply these rules in order.
+Recheck availability on every selection using the policy above. Only for a local file, use the run's original expression and scope with the current data. Apply these rules in order.
 
 | Condition | Text, hit list and notice |
 | --- | --- |
@@ -253,23 +268,24 @@ one traversal task
     -> observable collection and virtualized DataGrid
 ```
 
-**Producer.** Run on the thread pool. Initialize a LIFO stack from the reversed root list and an ordinal-ignore-case visited set. Pop a path, wait on the initially open pause gate with the cancellation token, skip repeats and mark it visited. For an explicit file run the name check immediately. If a path disappeared after validation, record `Folder unavailable.` For a directory, test exclusions first. Count an excluded directory once and prune its descendants.
+**Producer.** Run on the thread pool. Initialize a LIFO stack from the reversed root list and an ordinal-ignore-case visited set. Pop a path, wait on the initially open pause gate with the cancellation token, skip repeats and mark it visited. For an explicit file run the name check immediately. If a path disappeared after validation, record `Folder unavailable.` For a directory, check its Windows reparse tag before enumeration, including explicitly entered directories. Count a Link and skip it. For ordinary or recognized cloud folders, test exclusions. Count an excluded directory once and prune its descendants.
 
-Enumerate immediate files and directories with DirectoryInfo.EnumerateFileSystemInfos. Check the gate between entries. Consider all files, including hidden and system files. For directories, recurse only if enabled. If recursing, count and skip discovered directory reparse points, otherwise push the directory. Explicit root paths are processed directly. An excluded parent prunes that traversal, but an explicitly supplied descendant is evaluated as its own root. The visited set tracks popped paths. It prevents repeated directory walks, but an explicitly supplied file also found under a supplied directory can appear twice. Preserve this edge case.
+Enumerate immediate files and directories with DirectoryInfo.EnumerateFileSystemInfos. Check the gate between entries. Consider all files, including hidden and system files. For directories, recurse only if enabled. If recursing, push each directory. Apply the directory policy when popping it. Explicit files still use the same protected content and preview paths. An excluded parent prunes that traversal, but an explicitly supplied descendant is evaluated as its own root. The visited set tracks popped paths. It prevents repeated directory walks, but an explicitly supplied file also found under a supplied directory can appear twice. Preserve this edge case.
 
 For a file increment Checked, test the leaf name if a name matcher exists, then await a token-aware write if accepted. Always complete the path writer in a finally step. Do not require a fully enumerated tree before searching content.
 
-**Workers.** Start exactly N thread-pool consumers and one producer. Each consumer asynchronously reads paths with the run token, waits on the gate, performs the optional scan, skips rejected scans, waits on the gate again, and awaits the output callback. A filename-only result has null Hits. A qualifying content result has a 64-bit count, possibly zero. Increment Found only after emission succeeds. Row arrival order can differ between runs.
+**Workers.** Start exactly N thread-pool consumers and one producer. Each consumer asynchronously reads paths with the run token, waits on the gate, performs the optional guarded scan, counts OnlineOnly and Link skips separately before incrementing Scanned, skips rejected scans, waits on the gate again, and awaits the output callback. A filename-only result has null Hits. A qualifying content result has a 64-bit count, possibly zero. Increment Found only after emission succeeds. Row arrival order can differ between runs.
 
 **State and failures.** One cancellation source and an initially signaled ManualResetEventSlim per run. Pause resets the gate. Resume sets it. Cancel cancels the token, including waits while paused, reads, writes and blocked output callbacks. Do not block the dispatcher awaiting a worker. Ignore OperationCanceledException only for cancellation of this run. On an unexpected failure cancel siblings and propagate the failure. Await all tasks before disposing run resources. Keep completed run metadata available for Details and previews until replaced or closed.
 
 | Counter | Exact increment point |
 | --- | --- |
 | Checked | Each file considered, before the name filter. |
-| Scanned, rendered as read | Each returned content scan, including binary or nonmatching files. Excludes failed reads and filename-only results. |
+| Scanned, rendered as read | Each content scan that read a local stream, including binary or nonmatching files. Excludes failed reads, blocked files and filename-only results. |
 | Binary | Returned scan marked binary. |
 | Excluded | Encountered directory pruned by a mask. |
-| Links | Discovered directory reparse point skipped during recursion. |
+| CloudSkipped | Filename candidates skipped for OnlineOnly availability during a content scan. Exclude previews, editor attempts, filename-only matches, filtered names and errors. |
+| Links | Non-cloud directory reparse points skipped during traversal and file links blocked during content search. |
 | Errors | Each recoverable exception. Store the first 100 details only. |
 | Found | Each result successfully emitted. The UI shows the separate count of rows already added. |
 
@@ -331,7 +347,7 @@ Use `%LOCALAPPDATA%\TextSearchV3\settings.json` for the normal constructor. No w
 
 Look for `Code.exe` under the Windows special folders. Check LocalApplicationData plus `Programs\Microsoft VS Code` first, then ProgramFiles plus `Microsoft VS Code`, then ProgramFilesX86 plus `Microsoft VS Code`. Use the first existing executable or an empty path. Default arguments are `--goto "{file}:{line}:{column}"`.
 
-On editor launch require a selected row. If the configured executable is missing open Settings, and stop on Cancel. Check that the selected file still exists, otherwise alert `File is no longer available.` Use the **current viewer caret**, including a manual reposition, with one-based line and column. Validate the executable and `{file}` placeholder. EditorCommand errors are `Choose an editor executable in Settings.` and `Editor arguments must include {file}.` Replace literal placeholders in order `{line}`, `{column}`, then `{file}`. Keep quoting controlled by the argument template. Use ProcessStartInfo with the executable separate from arguments and UseShellExecute false. Do not pass the command through a shell. Start the editor without waiting and dispose of the process handle.
+On editor launch require a selected row. Check that the selected file still exists, otherwise alert `File is no longer available.` Recheck availability even when a local preview is cached. If blocked, show its notice, disable OpenEditor and return without launching any process. Apply to the button, context menu, double-click and Ctrl+Enter. If the configured executable is missing open Settings, stop on Cancel, and repeat the availability check after saving. Use the **current viewer caret**, including a manual reposition, with one-based line and column. Validate the executable and `{file}` placeholder. EditorCommand errors are `Choose an editor executable in Settings.` and `Editor arguments must include {file}.` Replace literal placeholders in order `{line}`, `{column}`, then `{file}`. Keep quoting controlled by the argument template. Use ProcessStartInfo with the executable separate from arguments and UseShellExecute false. Do not pass the command through a shell. Start the editor without waiting and dispose of the process handle.
 
 **Copy path** and **Copy full path** copy the selected full path as text. **Show in Explorer** starts `explorer.exe` with `/select,"{full path}"`. With no selected row these actions do nothing. Show failures in an owner-bound information message box titled `TextSearchV3` with OK.
 
@@ -440,19 +456,19 @@ Browse folders opens a multiselect OpenFolderDialog titled `Choose one or more s
 | Finalize | Stop timer and clock. Re-enable Criteria and Start. Disable Pause and Stop, restore Pause label, keep Details enabled. SeaGreen status for clean completion, DarkOrange for errors or any other terminal state. Flush. If rows exist and there is no selection, select index 0. |
 | Close | Set closing flag, stop timer, cancel preview. Cancel an active run and dispose after its tasks settle. Dispose an idle run immediately. Avoid late window updates. |
 
-On completion with no rows show `No matching files` for Completed, otherwise show the terminal state. The hint is `Check your criteria or search another folder.` or, when there were errors, `Some items were unavailable. See Details.`
+On completion with no rows show `No matching files` for Completed, otherwise show the terminal state. The hint is `Check your criteria or search another folder.` or, when there were errors or cloud skips, `Some items were unavailable. See Details.`
 
 After a flush, title is `Results   {row count}`. Use N0 for all counters and N2 then ` s` for stopwatch total seconds. Status doubles as its own full tooltip. Use three spaces around each bullet. Example for the diagnostic fixture:
 
 ```text
-Completed   •   4 checked   •   3 read   •   1 binary / unsupported   •   1 excluded folders   •   0 links skipped   •   0 errors
+Completed   •   4 checked   •   3 read   •   0 cloud skipped   •   1 binary / unsupported   •   1 excluded folders   •   0 links skipped   •   0 errors
 ```
 
 ### Selection, navigation and highlighting
 
-1. On selection change cancel the previous preview using its own cancellation source. Copy and OpenEditor are enabled if and only if a row exists. Disable both arrows, clear the notice and HitInfo, reset active index to −1, clear hits, coloring, syntax definition and text. Show filename and full path tooltip, or Preview with no row. Show the overlay with `Loading…` or the original selection hint.
+1. On selection change cancel the previous preview using its own cancellation source. Enable Copy if a row exists. Disable OpenEditor until local availability is confirmed. Disable both arrows, clear the notice and HitInfo, reset active index to −1, clear hits, coloring, syntax definition and text. Show filename and full path tooltip, or Preview with no row. Show the overlay with `Loading…` or the original selection hint.
 2. If there is a row, capture its path, the run's matcher and effective SameLine. Run section 5 preview loading on a background task. Check the specific request's token before applying the result. An old request cannot overwrite newer text or clear a newer request's cancellation source. Ignore cancellation. On other current-request errors show `Preview unavailable` and the exception message in Notice.
-3. On success collapse EmptyViewer and show Notice only if nonempty. Install the hit lookup. Use AvalonEdit HighlightingManager's extension lookup with the lowercased extension including its dot. Unknown extensions use plain text. Assign text, scroll home and, when hits exist, enable the two arrows and call Next once. Otherwise leave HitInfo blank for a filename-only run or display `0 hits` for a content query.
+3. On success collapse EmptyViewer and show Notice only if nonempty. If availability is OnlineOnly or Link, stop with the viewer empty and navigation and editor disabled. For Local enable OpenEditor and install the hit lookup. Use AvalonEdit HighlightingManager's extension lookup with the lowercased extension including its dot. Unknown extensions use plain text. Assign text, scroll home and, when hits exist, enable the two arrows and call Next once. Otherwise leave HitInfo blank for a filename-only run or display `0 hits` for a content query.
 4. For modular navigation the new index equals (old index + direction + count) modulo count. Direction is +1 or −1. Set Active, set the caret offset via the document’s one-based line and column conversion, redraw the text view and scroll to that position. Display `1 / 2` etc. with N0 formatting. A manual caret move changes editor launch position but does not reset the current hit index.
 5. For each visible document line, shade the active hit’s full nonempty line LemonChiffon. Paint hit ranges from line offset plus column minus one, excluding the end offset. Use black foreground and Aquamarine on the active hit, Gold on the rest. Ignore zero-length and out-of-bounds spans for painting. Zero-width hits still participate in navigation. Preserve syntax coloring outside hit ranges.
 6. Route double-clicks only from actual DataGrid rows to the editor action. A header double-click must not launch the editor. Use section 7 for file actions.
@@ -485,7 +501,7 @@ Other editors     "{file}"
 
 **Search details** and **Search help** use 680-wide information dialogs. Show a wrapping, selectable, read-only borderless TextBox with automatic vertical scroll, maximum height the smaller of 550 and 65% of work area height. Right-align a Close cancel button at least 84 wide.
 
-Details takes a snapshot of Status followed by Look in, File name with NameMode enum in parentheses, Containing text with ContentMode enum in parentheses and Exclude folders from the captured run. Then show `Directory links are skipped to prevent cycles. Binary or unsupported content is skipped only when searching text.` Finish with `Errors (first 100)` and one detail per line, or `None`. The counter can exceed 100.
+Details takes a snapshot of Status followed by Look in, File name with NameMode enum in parentheses, Containing text with ContentMode enum in parentheses and Exclude folders from the captured run. Then show `Cloud files skipped during content search: {CloudSkipped}` using N0 formatting. Follow with `Online-only files can match by name. Content search, preview and editor launch require local data. Listing synced folders can retrieve names and metadata. Junctions and symbolic links are skipped. Binary or unsupported content is skipped only when searching text.` Finish with `Errors (first 100)` and one detail per line, or `None`. The counter can exceed 100.
 
 Use the following visible help copy, retaining line breaks between groups.
 
@@ -504,6 +520,10 @@ Separate search roots and excluded folder patterns with semicolons.
 .git;bin;obj;build*    Skip matching folders at any level, case-insensitively.
 Saved filters store the exclusion field. Favorites store all criteria.
 
+CLOUD FILES
+Online-only files can match by name. Content search, preview and Open in editor require a local copy.
+The cloud skipped count covers content searches only. Listing synced folders can retrieve metadata.
+
 KEYBOARD
 Enter or F5    Search                 Esc    Stop
 F3 / Shift+F3    Next / previous hit
@@ -513,9 +533,9 @@ Double-click a result to open it. Right-click for file actions.
 
 ## 11. Executable acceptance tests
 
-Recreate the baseline as **35 NUnit cases in 18 test methods**. The four parameterized methods yield 21 cases. Thirteen other SearchTests methods and one WindowTests method yield 14 more. Extra tests are welcome if reported separately. All fixture files are synthetic. Do not rely on a real repository, installed editor, user settings, clipboard contents or screen coordinates.
+Recreate the baseline as **38 NUnit cases in 21 test methods**. The four parameterized methods yield 21 cases. Sixteen other SearchTests methods and one WindowTests method yield 17 more. Extra tests are welcome if reported separately. All fixture files are synthetic. Do not rely on a real repository, installed editor, user settings, clipboard contents or screen coordinates.
 
-Use `SearchTests.cs` for the first 34 cases. Each case creates a fresh temporary directory with prefix `TextSearchV3Tests-`. Write UTF-8 without BOM unless specified, creating parents. Release handles and delete only the fixture's own temporary folder in teardown. The shared search helper uses two workers, a thread-safe result bag, awaits completion, asserts zero errors unless explicitly testing one, and sorts by Name for comparison. The UI itself does not presort.
+Use `SearchTests.cs` for the first 37 cases. Each case creates a fresh temporary directory with prefix `TextSearchV3Tests-`. Write UTF-8 without BOM unless specified, creating parents. Release handles and delete only the fixture's own temporary folder in teardown. The shared search helper uses two workers, a thread-safe result bag, awaits completion, asserts zero errors unless explicitly testing one, and sorts by Name for comparison. The UI itself does not presort.
 
 In this section `\n`, `\r` and `\0` in **file contents** mean actual LF, CR and NUL. In regex patterns preserve backslashes. Hit triples use (line, column, length).
 
@@ -584,11 +604,17 @@ Expect precisely Main.cs with 3 hits and sub\Test.cs with 1. Build expected abso
 
 **PerUserPreferencesRoundTrip.** Use a nonexistent `sub\prefs.json` beneath the fixture. Default workers must be 2. Remember 23 queries with the same root and Names equal to strings 0 through 22. Remember 8 again. Save filter `code` with value `.git;obj` and favorite `source` with the same root, `*.cs`, `hello` and `.git;obj`. Set Workers to 4 and save. Reload and require 20 history entries, newest Names = 8, equal filters and favorites, and Workers 4. Temporarily set the editor to the test process executable, build the command without launching it for `C:\work dir\{line}.cs` at line 9 column 17, and assert the exact argument string `--goto "C:\work dir\{line}.cs:9:17"`. Clear history, save, reload and require empty history.
 
+**WindowsCloudMetadata.** Test the actual Windows classifier with synthetic attributes. Offline and each recall flag block ordinary and cloud files. All 16 cloud tag variants permit directory listing even with RecallOnDataAccess. A cloud file with tag `0x9000201A` and Unpinned is local in this fixture. The base tag `0x9000001A` alone reports partial. Pinned plus Offline is blocked. Verify Link for file and directory reparse points with tags `0xA0000003`, `0xA000000C`, `0x9000001C` and zero.
+
+**OfflineNamesRemainSearchableWithoutOpeningFiles.** Write local.cs, sub\online.cs and not-matched.txt containing needle. On this disposable Windows fixture only, mark online.cs Offline and hold it with FileShare.None. With `*.cs` and blank content require both CS rows, including the offline path with null Hits, zero reads, zero errors and zero CloudSkipped. With content `needle` require Checked 3, Scanned 1, Found 1, CloudSkipped 1 and zero errors, binary or link skips. Direct preview of the locked offline path must return an OnlineOnly notice, empty text and no hits. Release the lock and restore attributes in finally.
+
+**ExplicitFileAndChangedAvailability.** Search an explicit single.cs containing needle. Verify a local hit. Set Offline on this synthetic file, then require preview and fresh path inspection to report OnlineOnly. Content search with one worker skips one, reads and finds zero, with no errors. Changing the name mask to `*.xml` yields no results. Restore normal attributes in finally, then check that preview again finds one hit and inspection returns Local.
+
 ### RealWindowSearchAndNavigation
 
 Implement this final test in `WindowTests.cs`, marked STA and NonParallelizable. Use a real WPF window. This is also the visual acceptance fixture.
 
-1. Create a fresh temporary folder with prefix `TextSearchV3Window-`. Create App in explicit-shutdown mode. Save the previous synchronization context and install a DispatcherSynchronizationContext for the app's dispatcher **before raising any async click**. Initialize application resources. Instantiate MainWindow with a `prefs.json` path inside this temporary folder. Do not run a second startup window.
+1. Create a fresh temporary folder with prefix `TextSearchV3Window-`. Create App in explicit-shutdown mode. Save the previous synchronization context and install a DispatcherSynchronizationContext for the app's dispatcher **before raising any async click**. Initialize application resources. Save temporary preferences with an empty editor path to `prefs.json` in that folder and instantiate MainWindow with this settings path. Do not run a second startup window.
 2. Set manual positioning, left and top −10000, width 1080, height 660, no taskbar entry and no activation. Show the window. Write Other.txt containing `exception` and MessageWindow.cs with the following lines, LF endings and one final LF. The line numbers in the left column are annotations. Omit them and the separating space when writing the fixture. Lines 2 and 9 are empty.
 
 ```text
@@ -608,7 +634,8 @@ Implement this final test in `WindowTests.cs`, marked STA and NonParallelizable.
 3. Resolve named controls via FindName. Set Roots to the fixture path, Names to `*.cs` and ContentTerm to `exception`. Raise the Start button’s routed Click event. Pump the dispatcher to ApplicationIdle and sleep about 10 ms between checks. Allow at most 10 seconds for **both** Start and Next to be enabled. A plain blocking wait can deadlock UI continuations.
 4. Require exactly one Results row. HitInfo reads `1 / 2`, Viewer is read-only, its syntax definition is non-null and the caret is on line 7. Click Next twice, observing 10 then 7. Click Prev twice, observing 10 then 7. On failure include Notice text.
 5. Update the layout. If environment variable `TEXTSEARCH_TEST_IMAGE` is set, render the actual client content at its actual width and height to a 96-DPI Pbgra32 RenderTargetBitmap, then PNG-encode to that path. Expect a selected pale-blue row, left Location and Hits columns, right line 7 lightly shaded, embedded Exception in green and line 10’s lowercase exception in gold. Current filename MessageWindow.cs, hit indicator 1 / 2, status Completed. Do not compare elapsed time or the temporary directory name.
-6. In finally close the window, shut down the application, restore the previous synchronization context and delete only this test's temporary data. Do not run external editor, Explorer or clipboard actions in this fixture.
+6. After the optional image capture, mark the synthetic MessageWindow.cs Offline. Verify fresh inspection reports OnlineOnly. Raise the OpenEditor click from the previously local selection and require a notice and disabled editor. Clear content and search again. Wait for auto-preview to settle. The one matching row remains with an empty viewer, Online-only notice, disabled editor and Next, and `0 cloud skipped`. Restore the content query and search. Expect no rows and `1 cloud skipped`. Restore normal attributes in finally, rerun and require editor and navigation enabled and Notice collapsed. Use the same dispatcher wait with a timeout for every search.
+7. In finally close the window, shut down the application, restore the previous synchronization context and delete only this test's temporary data. Do not run external editor, Explorer or clipboard actions in this fixture.
 
 ## 12. Build and package
 
@@ -646,7 +673,7 @@ After a successful publish, keep the entire self-contained output folder togethe
 
 ### README and dependency notice
 
-Write a user guide covering full extraction and startup, first search, mask examples, matching and scope, shortcuts, settings file location and plaintext retention, history clearing, worker and preview limits, unsupported formats, error handling, editor templates, test and publish commands and the file structure. Include `dotnet run --project Desktop/TextSearchV3.csproj -c Release` for development. Note that a managed computer can restrict unsigned programs even if they request no elevation.
+Write a user guide covering full extraction and startup, first search, mask examples, matching and scope, shortcuts, settings file location and plaintext retention, history clearing, worker and preview limits, always-on cloud protection, cloud skip counts, folder metadata traffic, unsupported formats, error handling, editor templates, test and publish commands and the file structure. Include `dotnet run --project Desktop/TextSearchV3.csproj -c Release` for development. Note that a managed computer can restrict unsigned programs even if they request no elevation.
 
 Use the following third-party notice as the contents of `AvalonEdit-LICENSE.txt`. The attribution URL is part of the notice. The build does not need to visit it.
 
@@ -694,7 +721,7 @@ SOFTWARE.
 Use these checks after the automated suite. Record which checks were actually performed. Use disposable sample files and an isolated test profile when testing persistence.
 
 - [ ] The solution contains one WPF project, one NUnit project and one handwritten application C# file. Both XAML files compile. Titles, namespace, settings folder, assembly and ZIP consistently use `TextSearchV3`.
-- [ ] The 35 baseline cases pass with zero skipped. Compare the real-window capture to section 8. The preview and list stay usable at 1080 × 660 and at the default size. Drag the divider and check both minimum widths.
+- [ ] The 38 baseline cases pass with zero skipped. Compare the real-window capture to section 8. The preview and list stay usable at 1080 × 660 and at the default size. Drag the divider and check both minimum widths.
 - [ ] With fresh settings, the search starts with two workers, recursion on, filename `*`, plain text, both case switches off, no exclusions and no automatic search. The Scope selector appears only for Boolean content.
 - [ ] Run the section 6 fixture. Try an invalid expression after a successful run and verify the prior results survive. Try a valid zero-result search and check the empty view.
 - [ ] Search enough small files to exceed both queues. While running, select rows rapidly, pause and cancel. Check that older preview tasks never replace the latest file, pending rows are retained, and a subsequent search starts normally.

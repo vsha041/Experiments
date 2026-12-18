@@ -19,10 +19,11 @@ public sealed class SearchRun : IDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly int workers;
     private readonly ConcurrentQueue<string> issues = new();
-    private int checkedFiles, scanned, binary, excluded, errors, links, found;
+    private int checkedFiles, scanned, binary, excluded, errors, links, found, cloudSkipped;
     public int Checked => Volatile.Read(ref checkedFiles);
     public int Scanned => Volatile.Read(ref scanned);
     public int Binary => Volatile.Read(ref binary);
+    public int CloudSkipped => Volatile.Read(ref cloudSkipped);
     public int Excluded => Volatile.Read(ref excluded);
     public int Errors => Volatile.Read(ref errors);
     public int Links => Volatile.Read(ref links);
@@ -86,6 +87,11 @@ public sealed class SearchRun : IDisposable
                             else throw new DirectoryNotFoundException("Folder unavailable.");
                             continue;
                         }
+                        if (FileAccessPolicy.Inspect(dir) == FileAvailability.Link)
+                        {
+                            Interlocked.Increment(ref links);
+                            continue;
+                        }
                         if (folders.Any(mask => mask.IsMatch(dir))) { Interlocked.Increment(ref excluded); continue; }
                         foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos())
                         {
@@ -95,12 +101,7 @@ public sealed class SearchRun : IDisposable
                                 var attributes = item.Attributes;
                                 if ((attributes & FileAttributes.Directory) == 0)
                                     await QueueFile(item.FullName);
-                                else if (Query.Recursive)
-                                {
-                                    if ((attributes & FileAttributes.ReparsePoint) != 0)
-                                        Interlocked.Increment(ref links);
-                                    else pending.Push(item.FullName);
-                                }
+                                else if (Query.Recursive) pending.Push(item.FullName);
                             }
                             catch (Exception ex) when (Skippable(ex)) { Report(item.FullName, ex); }
                         }
@@ -128,6 +129,16 @@ public sealed class SearchRun : IDisposable
                 {
                     try { scan = TextSearch.File(path, Content, SameLine, gate, token); }
                     catch (Exception ex) when (Skippable(ex)) { Report(path, ex); continue; }
+                    if (scan.Availability == FileAvailability.OnlineOnly)
+                    {
+                        Interlocked.Increment(ref cloudSkipped);
+                        continue;
+                    }
+                    if (scan.Availability == FileAvailability.Link)
+                    {
+                        Interlocked.Increment(ref links);
+                        continue;
+                    }
                     Interlocked.Increment(ref scanned);
                     if (scan.Binary) Interlocked.Increment(ref binary);
                     if (!scan.Matches) continue;

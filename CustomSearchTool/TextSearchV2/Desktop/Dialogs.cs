@@ -176,7 +176,11 @@ public partial class MainWindow
     {
         if (run == null) return;
         var q = run.Query;
-        Info("Search details", $"{Status.Text}\n\nLook in     {q.Roots}\nFile name     {q.Names}  ({q.NameMode})\nContaining text     {q.Content}  ({q.ContentMode})\nExclude folders     {q.Exclusions}\n\nDirectory links are skipped to prevent cycles. Binary or unsupported content is skipped only when searching text.\n\nErrors (first 100)\n" +
+        Info("Search details", $"{Status.Text}\n\nLook in     {q.Roots}\nFile name     {q.Names}  ({q.NameMode})\nContaining text     {q.Content}  ({q.ContentMode})\nExclude folders     {q.Exclusions}\n\n" +
+            $"Cloud files skipped during content search: {run.CloudSkipped:N0}\n" +
+            "Online-only files can match by name. Content search, preview and editor launch require local data. " +
+            "Listing synced folders can retrieve names and metadata. Junctions and symbolic links are skipped. " +
+            "Binary or unsupported content is skipped only when searching text.\n\nErrors (first 100)\n" +
             (run.Errors == 0 ? "None" : string.Join("\n", run.Issues)));
     }
 
@@ -194,6 +198,10 @@ public partial class MainWindow
         Separate search roots and excluded folder patterns with semicolons.
         .git;bin;obj;build*    Skip matching folders at any level, case-insensitively.
         Saved filters store the exclusion field. Favorites store all criteria.
+
+        CLOUD FILES
+        Online-only files can match by name. Content search, preview and Open in editor require a local copy.
+        The cloud skipped count covers content searches only. Listing synced folders can retrieve metadata.
 
         KEYBOARD
         Enter or F5    Search                 Esc    Stop

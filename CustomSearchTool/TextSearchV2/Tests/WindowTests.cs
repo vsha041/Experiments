@@ -20,6 +20,7 @@ public class WindowTests
         var prior = SynchronizationContext.Current;
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         app.InitializeComponent();
+        new Preferences { Editor = "" }.Save(Path.Combine(root, "prefs.json"));
         var window = new MainWindow(Path.Combine(root, "prefs.json"))
         {
             ShowInTaskbar = false, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual,
@@ -27,6 +28,16 @@ public class WindowTests
         };
         T Find<T>(string name) where T : class => (T)window.FindName(name);
         void Press(string name) => Find<Button>(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        void WaitUntil(Func<bool> ready)
+        {
+            var timer = Stopwatch.StartNew();
+            while (!ready() && timer.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                window.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(() => { }));
+                Thread.Sleep(10);
+            }
+            Assert.That(ready(), Is.True, Find<TextBlock>("Status").Text);
+        }
         try
         {
             window.Show();
@@ -39,12 +50,7 @@ public class WindowTests
             Press("Start");
             var grid = Find<DataGrid>("Results");
             var viewer = Find<TextEditor>("Viewer");
-            var timer = Stopwatch.StartNew();
-            while ((!Find<Button>("Start").IsEnabled || !Find<Button>("Next").IsEnabled) && timer.Elapsed < TimeSpan.FromSeconds(10))
-            {
-                window.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(() => { }));
-                Thread.Sleep(10);
-            }
+            WaitUntil(() => Find<Button>("Start").IsEnabled && Find<Button>("Next").IsEnabled);
             Assert.That(grid.Items.Count, Is.EqualTo(1));
             Assert.That(Find<TextBlock>("HitInfo").Text, Is.EqualTo("1 / 2"), Find<TextBlock>("Notice").Text);
             Assert.That(viewer.IsReadOnly, Is.True);
@@ -68,6 +74,36 @@ public class WindowTests
                 using var stream = File.Create(output);
                 encoder.Save(stream);
             }
+            var sample = Path.Combine(root, "MessageWindow.cs");
+            File.SetAttributes(sample, FileAttributes.Offline);
+            try
+            {
+                // A previously local selection must be checked again on editor launch.
+                Assert.That(FileAccessPolicy.Inspect(sample), Is.EqualTo(FileAvailability.OnlineOnly));
+                Press("OpenEditor");
+                Assert.That(Find<Button>("OpenEditor").IsEnabled, Is.False);
+                Assert.That(Find<TextBlock>("Notice").Text, Does.Contain("Online-only"));
+                Find<TextBox>("ContentTerm").Clear();
+                Press("Start");
+                WaitUntil(() => Find<Button>("Start").IsEnabled &&
+                    Find<TextBlock>("Notice").Visibility == Visibility.Visible);
+                Assert.That(grid.Items.Count, Is.EqualTo(1));
+                Assert.That(viewer.Text, Is.Empty);
+                Assert.That(Find<TextBlock>("Notice").Text, Does.Contain("Online-only"));
+                Assert.That(Find<Button>("OpenEditor").IsEnabled, Is.False);
+                Assert.That(Find<Button>("Next").IsEnabled, Is.False);
+                Assert.That(Find<TextBlock>("Status").Text, Does.Contain("0 cloud skipped"));
+                Find<TextBox>("ContentTerm").Text = "exception";
+                Press("Start");
+                WaitUntil(() => Find<Button>("Start").IsEnabled);
+                Assert.That(grid.Items.Count, Is.Zero);
+                Assert.That(Find<TextBlock>("Status").Text, Does.Contain("1 cloud skipped"));
+            }
+            finally { File.SetAttributes(sample, FileAttributes.Normal); }
+            Press("Start");
+            WaitUntil(() => Find<Button>("Start").IsEnabled && Find<Button>("Next").IsEnabled);
+            Assert.That(Find<Button>("OpenEditor").IsEnabled, Is.True);
+            Assert.That(Find<TextBlock>("Notice").Visibility, Is.EqualTo(Visibility.Collapsed));
         }
         finally
         {

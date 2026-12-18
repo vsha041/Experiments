@@ -147,7 +147,8 @@ public partial class MainWindow : Window
                 SetActive(false);
                 if (state != "Completed" || run.Errors > 0) StatusLight.Fill = Brushes.DarkOrange;
                 EmptyTitle.Text = state == "Completed" ? "No matching files" : state;
-                EmptyHint.Text = run.Errors == 0 ? "Check your criteria or search another folder." : "Some items were unavailable. See Details.";
+                EmptyHint.Text = run.Errors == 0 && run.CloudSkipped == 0
+                    ? "Check your criteria or search another folder." : "Some items were unavailable. See Details.";
                 Flush();
                 if (rows.Count > 0 && Results.SelectedItem is null) Results.SelectedIndex = 0;
             }
@@ -160,7 +161,7 @@ public partial class MainWindow : Window
         for (int i = 0; i < 500 && pending.Reader.TryRead(out var item); i++) rows.Add(item);
         if (rows.Count != 0) EmptyResults.Visibility = Visibility.Collapsed;
         ResultsTitle.Text = $"Results   {rows.Count:N0}";
-        Status.Text = $"{state}   •   {run.Checked:N0} checked   •   {run.Scanned:N0} read   •   {run.Binary:N0} binary / unsupported   •   {run.Excluded:N0} excluded folders   •   {run.Links:N0} links skipped   •   {run.Errors:N0} errors";
+        Status.Text = $"{state}   •   {run.Checked:N0} checked   •   {run.Scanned:N0} read   •   {run.CloudSkipped:N0} cloud skipped   •   {run.Binary:N0} binary / unsupported   •   {run.Excluded:N0} excluded folders   •   {run.Links:N0} links skipped   •   {run.Errors:N0} errors";
         Status.ToolTip = Status.Text;
         Elapsed.Text = $"{watch.Elapsed.TotalSeconds:N2} s";
     }
@@ -194,7 +195,8 @@ public partial class MainWindow : Window
     {
         previewStop?.Cancel();
         var row = Results.SelectedItem as Result;
-        Copy.IsEnabled = OpenEditor.IsEnabled = row != null;
+        Copy.IsEnabled = row != null;
+        OpenEditor.IsEnabled = false;
         Prev.IsEnabled = Next.IsEnabled = false;
         FileTitle.Text = row?.Name ?? "Preview";
         FileTitle.ToolTip = row?.Path;
@@ -217,11 +219,13 @@ public partial class MainWindow : Window
             var preview = await Task.Run(() => TextSearch.Load(row.Path, query, sameLine, source.Token));
             if (source.IsCancellationRequested) return;
             EmptyViewer.Visibility = Visibility.Collapsed;
+            OpenEditor.IsEnabled = preview.Availability == FileAvailability.Local;
             if (preview.Notice.Length > 0)
             {
                 Notice.Text = preview.Notice;
                 Notice.Visibility = Visibility.Visible;
             }
+            if (preview.Availability != FileAvailability.Local) return;
             hits = preview.Hits;
             colors.Reset(hits);
             Viewer.SyntaxHighlighting = HighlightingManager.Instance.GetDefinitionByExtension(Path.GetExtension(row.Name).ToLowerInvariant());
@@ -278,14 +282,29 @@ public partial class MainWindow : Window
     private void EditorClick(object sender, RoutedEventArgs e)
     {
         if (Results.SelectedItem is not Result row) return;
-        if (!File.Exists(prefs.Editor) && !EditSettings()) return;
         try
         {
             if (!File.Exists(row.Path)) throw new FileNotFoundException("File is no longer available.");
+            if (!CanOpenSelectedFile(row)) return;
+            if (!File.Exists(prefs.Editor))
+            {
+                if (!EditSettings() || !CanOpenSelectedFile(row)) return;
+            }
             var caret = Viewer.TextArea.Caret;
             Process.Start(prefs.EditorCommand(row.Path, caret.Line, caret.Column))?.Dispose();
         }
         catch (Exception ex) { Alert(ex.Message); }
+    }
+
+    private bool CanOpenSelectedFile(Result row)
+    {
+        // Covers double-click, the menu and Ctrl+Enter even if the preview is still loading.
+        var availability = FileAccessPolicy.Inspect(row.Path);
+        if (availability == FileAvailability.Local) return true;
+        OpenEditor.IsEnabled = false;
+        Notice.Text = FileAccessPolicy.Notice(availability);
+        Notice.Visibility = Visibility.Visible;
+        return false;
     }
 
     private void ExploreClick(object sender, RoutedEventArgs e)
