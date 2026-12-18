@@ -1,0 +1,157 @@
+using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
+
+namespace TextSearchV2;
+
+public record Result(string Path, long? Hits)
+{
+    public string Name => System.IO.Path.GetFileName(Path);
+    public string Folder => System.IO.Path.GetDirectoryName(Path)!;
+}
+
+public sealed class SearchRun : IDisposable
+{
+    private readonly string[] roots;
+    private readonly Expression? names;
+    private readonly Regex[] folders;
+    private readonly ManualResetEventSlim gate = new(true);
+    private readonly CancellationTokenSource stop = new();
+    private readonly int workers;
+    private readonly ConcurrentQueue<string> issues = new();
+    private int checkedFiles, scanned, binary, excluded, errors, links, found;
+    public int Checked => Volatile.Read(ref checkedFiles);
+    public int Scanned => Volatile.Read(ref scanned);
+    public int Binary => Volatile.Read(ref binary);
+    public int Excluded => Volatile.Read(ref excluded);
+    public int Errors => Volatile.Read(ref errors);
+    public int Links => Volatile.Read(ref links);
+    public int Found => Volatile.Read(ref found);
+    public string[] Issues => issues.ToArray();
+    public Query Query { get; }
+    public Expression? Content { get; }
+    public bool SameLine => Query.ContentMode == MatchMode.Boolean && Query.SameLine;
+    public bool Paused => !gate.IsSet;
+    public bool Cancelled => stop.IsCancellationRequested;
+
+    public SearchRun(Query query, int workers)
+    {
+        if (workers is < 1 or > 64) throw new ArgumentException("Choose between 1 and 64 workers.");
+        this.workers = workers;
+        Query = query;
+        roots = Expression.Parts(query.Roots).Select(r => Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(Environment.ExpandEnvironmentVariables(r.Trim('"'))))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (roots.Length == 0) throw new ArgumentException("Choose a folder to search.");
+        foreach (var root in roots)
+            if (!Directory.Exists(root) && !File.Exists(root))
+                throw new ArgumentException($"Cannot access this location: {root}");
+        names = string.IsNullOrWhiteSpace(query.Names) ? null : new(query.Names, query.NameMode, query.NameCase);
+        Content = query.Content.Length == 0 ? null : new(query.Content, query.ContentMode, query.ContentCase);
+        folders = Expression.Parts(query.Exclusions).Select(mask => Expression.Pattern(
+            @"(?:\A|\\)" + Expression.Glob(mask.Replace('/', '\\').TrimEnd('\\')) + @"\z", false)).ToArray();
+    }
+
+    public void Pause() => gate.Reset();
+    public void Resume() => gate.Set();
+    public void Cancel() => stop.Cancel();
+
+    private void Report(string path, Exception ex)
+    {
+        if (Interlocked.Increment(ref errors) <= 100)
+            issues.Enqueue($"{path} — {ex.Message}");
+    }
+
+    private static bool Skippable(Exception ex) => ex is IOException or UnauthorizedAccessException
+        or RegexMatchTimeoutException or System.Security.SecurityException;
+
+    public async Task ExecuteAsync(Func<Result, CancellationToken, ValueTask> emit)
+    {
+        var token = stop.Token;
+        var queue = Channel.CreateBounded<string>(new BoundedChannelOptions(512) { SingleWriter = true });
+        async Task Produce()
+        {
+            try
+            {
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var pending = new Stack<string>(roots.Reverse());
+                while (pending.TryPop(out var dir))
+                {
+                    gate.Wait(token);
+                    if (!visited.Add(dir)) continue;
+                    try
+                    {
+                        if (!Directory.Exists(dir))
+                        {
+                            if (File.Exists(dir)) await QueueFile(dir);
+                            else throw new DirectoryNotFoundException("Folder unavailable.");
+                            continue;
+                        }
+                        if (folders.Any(mask => mask.IsMatch(dir))) { Interlocked.Increment(ref excluded); continue; }
+                        foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                        {
+                            gate.Wait(token);
+                            try
+                            {
+                                var attributes = item.Attributes;
+                                if ((attributes & FileAttributes.Directory) == 0)
+                                    await QueueFile(item.FullName);
+                                else if (Query.Recursive)
+                                {
+                                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                                        Interlocked.Increment(ref links);
+                                    else pending.Push(item.FullName);
+                                }
+                            }
+                            catch (Exception ex) when (Skippable(ex)) { Report(item.FullName, ex); }
+                        }
+                    }
+                    catch (Exception ex) when (Skippable(ex)) { Report(dir, ex); }
+                }
+            }
+            finally { queue.Writer.TryComplete(); }
+
+            async ValueTask QueueFile(string path)
+            {
+                Interlocked.Increment(ref checkedFiles);
+                if (names is null || names.IsMatch(Path.GetFileName(path)))
+                    await queue.Writer.WriteAsync(path, token);
+            }
+        }
+
+        async Task Consume()
+        {
+            await foreach (var path in queue.Reader.ReadAllAsync(token))
+            {
+                gate.Wait(token);
+                Scan? scan = null;
+                if (Content is not null)
+                {
+                    try { scan = TextSearch.File(path, Content, SameLine, gate, token); }
+                    catch (Exception ex) when (Skippable(ex)) { Report(path, ex); continue; }
+                    Interlocked.Increment(ref scanned);
+                    if (scan.Binary) Interlocked.Increment(ref binary);
+                    if (!scan.Matches) continue;
+                }
+                gate.Wait(token);
+                await emit(new Result(path, scan?.Count), token);
+                Interlocked.Increment(ref found);
+            }
+        }
+
+        async Task Guard(Func<Task> action)
+        {
+            try { await action(); }
+            catch (OperationCanceledException) when (Cancelled) { }
+            catch { Cancel(); throw; }
+        }
+        var tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(() => Guard(Consume))).ToList();
+        tasks.Add(Task.Run(() => Guard(Produce)));
+        await Task.WhenAll(tasks);
+    }
+
+    public void Dispose()
+    {
+        gate.Dispose();
+        stop.Dispose();
+    }
+}

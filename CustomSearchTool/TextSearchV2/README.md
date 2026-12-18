@@ -1,0 +1,57 @@
+# TextSearchV2
+
+A single-window, non-indexed Windows file and source search tool. The application runs independently and uses its own configuration.
+
+## Run
+
+Extract the **entire** Windows x64 ZIP to a folder where you can run applications. Start **TextSearchV2.exe**. Keep its neighboring files and subfolders together. The self-contained build includes the .NET 10 desktop runtime. It starts as the caller, with no installation, service or shell registration. A managed PC may still restrict unsigned applications and access to files.
+
+## Your first search
+
+1. Choose one or more folders using **Browse folders** or enter paths separated by semicolons in **Look in**. Subfolders are included by default.
+2. Enter `*.cs` under **File name** and `exception` under **Containing text**. The default content mode is Plain text with Match case off, so this finds the substring in `InvalidOperationException`.
+3. Optionally enter `.git;bin;obj;node_modules` in **Exclude folders**. There are no preset exclusions enabled. Save an exclusion list under **Saved filters** to reuse it with different queries.
+4. Press Enter or F5. Results appear as workers finish files. Pause and resume during a scan, or press Esc to stop and retain completed rows. Some results already queued may still appear. See **Details** for skipped items and the first 100 errors.
+5. Select a row to see the current file with syntax coloring where supported. Press F3 or Shift+F3 to cycle through matches. The active match is green and other matches are gold. Click in the preview to move the caret.
+6. Use **Open in editor** or Ctrl+Enter to open the file at the caret. Double-clicking a row also opens the editor. Right-click to copy the path or show the file in Explorer.
+
+## Search rules
+
+| Field | Examples and behavior |
+| --- | --- |
+| Wildcard filename | `*.cs;*.xaml;!*.g.cs;!*.Designer.cs`. Each mask matches a full leaf name. `*` matches zero or more characters, `?` matches one. Prefix each excluded mask with `!` or `NOT:`. Use `*` for all files, including extensionless files. |
+| Folder exclusions | Match a folder name or path suffix case-insensitively. `build*;src\generated` skips matching folders and their descendants. Pick a saved filter to replace the exclusion field. |
+| Plain text | A literal substring. Leave content empty to search names only, including binary files. |
+| Whole word | A literal phrase bounded by non-word characters or the start/end of a line. Underscores count as word characters. |
+| Regex | .NET patterns, evaluated on each individual line or on the filename. For example, `throw\s+new\s+\w+Exception`. A 500 ms match timeout guards against expensive expressions. |
+| Boolean | Uppercase `NOT`, `AND`, `OR` in decreasing precedence. Adjacent terms imply AND. Use parentheses and double quotes for phrases. Example `("invalid operation" OR exception) AND NOT debug`. Terms match literal substrings. |
+| Scope | Boolean content defaults to **Whole file**. Terms can occur on separate lines. **Same line** requires the entire expression on one line. Only positive terms are highlighted, so a negative-only search may have matching files with zero hits. |
+
+Filename and content matching have independent case switches. Hits count non-overlapping occurrences per positive term. Different terms can overlap. The search and preview read separately, so a file changed during a search may show newer text in the preview.
+
+## Settings and limits
+
+- **Settings** controls 1–64 concurrent file-search workers, default 2, starting with the next search. Windows schedules them. This does not enforce CPU affinity or a CPU percentage.
+- The editor defaults to VS Code when found in its usual user or system location. Otherwise browse to an editor executable. For VS Code use `--goto "{file}:{line}:{column}"`. For Notepad++ use `-n{line} -c{column} "{file}"`. Other editors may accept only `"{file}"`. Position support depends on the editor.
+- Preferences, the 20 most recent distinct searches, named favorites and named exclusion filters are stored as plain JSON in `%LOCALAPPDATA%\TextSearchV2\settings.json`. The last criteria are restored at startup. Clear history through **History**. Favorites and saved filters are managed separately. No file contents or indexes are stored there.
+- Content matching is for UTF-8 and BOM-marked UTF-16/UTF-32 text. Binary detection is heuristic. Decoded control characters U+0000–0008 and U+FFFD cause a skip. Legacy encodings may be skipped. No Office, archive, PDF or OCR extraction.
+- Discovered directory reparse points are counted and skipped to avoid cycles. File access errors are reported. A line exceeding 16,777,216 characters produces an error for that file. Pause and stop are cooperative, so a pending filesystem operation may need to finish.
+- The read-only preview is limited to 8 MiB and navigation to 50,000 hits. Larger files can still be searched. Use the external editor to view them. Zero-width regex matches position the caret but have no characters to color.
+
+## Build and run tests
+
+Use PowerShell on Windows with a .NET SDK capable of targeting .NET 10 and NuGet access on the build machine. Open `TextSearchV2.slnx` or run these commands from its directory.
+
+```powershell
+dotnet test Tests/Search.Tests.csproj -c Release
+dotnet run --project Desktop/TextSearchV2.csproj -c Release
+.\Publish.ps1
+```
+
+The publish script produces `artifacts\TextSearchV2-win-x64` and a corresponding ZIP. The NUnit suite includes a WPF window test and requires a Windows desktop session. The test window uses temporary settings and sample data.
+
+- `Core` contains matching, streaming text scans, parallel discovery and preferences.
+- `Desktop` contains the single-window WPF interface, dialogs and AvalonEdit integration.
+- `Tests` contains the NUnit search, settings and WPF tests.
+
+The packaged app includes the applicable .NET and AvalonEdit notices under `licenses`.

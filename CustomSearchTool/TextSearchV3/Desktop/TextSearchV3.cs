@@ -1,0 +1,1116 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Highlighting;
+using ICSharpCode.AvalonEdit.Rendering;
+using Microsoft.Win32;
+
+namespace TextSearchV3;
+
+#region Application
+
+public partial class App : System.Windows.Application { }
+
+#endregion
+
+#region Search criteria and expressions
+
+public enum MatchMode { Wildcards, PlainText, WholeWord, Regex, Boolean }
+
+public sealed record Query(
+    string Roots = "", string Names = "*", string Content = "", string Exclusions = "",
+    MatchMode NameMode = MatchMode.Wildcards, MatchMode ContentMode = MatchMode.PlainText,
+    bool NameCase = false, bool ContentCase = false, bool Recursive = true, bool SameLine = false);
+
+public readonly record struct Hit(int Line, int Column, int Length);
+
+public sealed class Expression
+{
+    private readonly List<Term> terms = [];
+    private readonly Func<bool[], bool> evaluate;
+    private readonly HashSet<int> positive = [];
+    private readonly bool sensitive;
+    public int Count => terms.Count;
+
+    private sealed class Term(string value, bool sensitive, Regex? regex)
+    {
+        private readonly StringComparison comparison = sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        public bool Matches(string text) => regex?.IsMatch(text) ?? text.Contains(value, comparison);
+
+        public long Collect(string line, int number, List<Hit>? hits, CancellationToken token)
+        {
+            long count = 0;
+            if (regex is not null)
+            {
+                foreach (var match in regex.EnumerateMatches(line))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (hits?.Count < TextSearch.HitLimit) hits.Add(new(number, match.Index + 1, match.Length));
+                    count++;
+                }
+            }
+            else
+            {
+                int at = 0;
+                while ((at = line.IndexOf(value, at, comparison)) >= 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (hits?.Count < TextSearch.HitLimit) hits.Add(new(number, at + 1, value.Length));
+                    at += value.Length;
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    public static Regex Pattern(string pattern, bool sensitive) => new(pattern,
+        RegexOptions.CultureInvariant | (sensitive ? RegexOptions.None : RegexOptions.IgnoreCase),
+        TimeSpan.FromMilliseconds(500));
+
+    public static string Glob(string mask) => Regex.Escape(mask).Replace(@"\*", ".*").Replace(@"\?", ".");
+    public static string[] Parts(string list) => list.Split([';', '\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+
+    public Expression(string value, MatchMode mode, bool sensitive)
+    {
+        this.sensitive = sensitive;
+        if (value.Length == 0) throw new ArgumentException("Please enter a search term.");
+        if (mode == MatchMode.Boolean)
+        {
+            var parser = new BooleanParser(value, this);
+            evaluate = parser.Parse();
+        }
+        else if (mode == MatchMode.Wildcards)
+        {
+            var patterns = Parts(value);
+            if (patterns.Length == 0) throw new ArgumentException("Enter a filename pattern.");
+            foreach (var part in patterns)
+            {
+                int prefix = part.StartsWith('!') ? 1 : part.StartsWith("NOT:", StringComparison.OrdinalIgnoreCase) ? 4 : 0;
+                var mask = part[prefix..];
+                if (mask.Length == 0) throw new ArgumentException("Enter a pattern after the exclusion prefix.");
+                Add(mask, prefix == 0, Pattern(@"\A" + Glob(mask) + @"\z", sensitive));
+            }
+            evaluate = flags =>
+            {
+                bool included = positive.Count == 0;
+                for (int i = 0; i < flags.Length; i++)
+                    if (flags[i])
+                    {
+                        if (!positive.Contains(i)) return false;
+                        included = true;
+                    }
+                return included;
+            };
+        }
+        else
+        {
+            var regex = mode switch
+            {
+                MatchMode.Regex => Pattern(value, sensitive),
+                MatchMode.WholeWord => Pattern(@"(?<!\w)" + Regex.Escape(value) + @"(?!\w)", sensitive),
+                _ => null
+            };
+            evaluate = Add(value, true, regex);
+        }
+    }
+
+    private Func<bool[], bool> Add(string value, bool include, Regex? regex = null)
+    {
+        int index = terms.Count;
+        terms.Add(new Term(value, sensitive, regex));
+        if (include) positive.Add(index);
+        return flags => flags[index];
+    }
+
+    public bool IsMatch(string text)
+    {
+        if (Count == 1 && positive.Count == 1) return terms[0].Matches(text);
+        var flags = new bool[Count];
+        Check(text, flags);
+        return evaluate(flags);
+    }
+
+    public void Check(string text, bool[] flags)
+    {
+        for (int i = 0; i < Count; i++) flags[i] = terms[i].Matches(text);
+    }
+
+    public bool Accepts(bool[] flags) => evaluate(flags);
+
+    public long Collect(string text, int line, bool[] flags, List<Hit>? hits, CancellationToken token)
+    {
+        long count = 0;
+        foreach (int i in positive)
+            if (flags[i]) count += terms[i].Collect(text, line, hits, token);
+        return count;
+    }
+
+    // NOT binds tighter than AND (including adjacent terms), then OR.
+    private sealed class BooleanParser
+    {
+        private readonly List<(string Kind, string Value)> tokens = [];
+        private readonly Expression owner;
+        private readonly Dictionary<string, int> indices;
+        private int position;
+        private string Current => tokens[position].Kind;
+
+        public BooleanParser(string input, Expression owner)
+        {
+            this.owner = owner;
+            indices = new(owner.sensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+            int i = 0;
+            while (i < input.Length)
+            {
+                if (char.IsWhiteSpace(input[i])) { i++; continue; }
+                if (tokens.Count >= 256) throw new ArgumentException("Use at most 256 Boolean tokens.");
+                if (input[i] is '(' or ')') tokens.Add((input[i++].ToString(), ""));
+                else if (input[i] == '"')
+                {
+                    var word = new StringBuilder();
+                    i++;
+                    while (i < input.Length && input[i] != '"')
+                    {
+                        if (input[i] == '\\' && i + 1 < input.Length && input[i + 1] == '"') i++;
+                        word.Append(input[i++]);
+                    }
+                    if (i == input.Length || word.Length == 0) throw new ArgumentException("Check the quotes in the Boolean expression.");
+                    i++;
+                    tokens.Add(("term", word.ToString()));
+                }
+                else
+                {
+                    int start = i++;
+                    while (i < input.Length && !char.IsWhiteSpace(input[i]) && input[i] is not ('(' or ')' or '"')) i++;
+                    var word = input[start..i];
+                    tokens.Add((word is "AND" or "OR" or "NOT" ? word : "term", word));
+                }
+            }
+            tokens.Add(("end", ""));
+        }
+
+        public Func<bool[], bool> Parse()
+        {
+            var result = Or(false);
+            if (Current != "end") throw new ArgumentException("Unexpected closing parenthesis.");
+            return result;
+        }
+
+        private Func<bool[], bool> Or(bool negative)
+        {
+            var result = And(negative);
+            while (Current == "OR")
+            {
+                position++;
+                var left = result;
+                var right = And(negative);
+                result = f => left(f) || right(f);
+            }
+            return result;
+        }
+
+        private Func<bool[], bool> And(bool negative)
+        {
+            var result = Factor(negative);
+            while (Current is "AND" or "term" or "NOT" or "(")
+            {
+                if (Current == "AND") position++;
+                var left = result;
+                var right = Factor(negative);
+                result = f => left(f) && right(f);
+            }
+            return result;
+        }
+
+        private Func<bool[], bool> Factor(bool negative)
+        {
+            if (Current == "NOT")
+            {
+                position++;
+                var inner = Factor(!negative);
+                return f => !inner(f);
+            }
+            if (Current == "(")
+            {
+                position++;
+                var inner = Or(negative);
+                if (Current != ")") throw new ArgumentException("Missing closing parenthesis.");
+                position++;
+                return inner;
+            }
+            if (Current != "term") throw new ArgumentException("Expected a word or phrase in the Boolean expression.");
+            var word = tokens[position++].Value;
+            if (!indices.TryGetValue(word, out int index))
+            {
+                indices.Add(word, owner.Count);
+                return owner.Add(word, !negative);
+            }
+            if (!negative) owner.positive.Add(index);
+            return flags => flags[index];
+        }
+    }
+}
+
+#endregion
+
+#region Text scanning and preview
+
+public record Scan(bool Matches, long Count, bool Binary = false);
+public record Preview(string Text, List<Hit> Hits, string Notice);
+
+public static class TextSearch
+{
+    public const int HitLimit = 50_000;
+    public const int PreviewBytes = 8 * 1024 * 1024;
+
+    private static FileStream Open(string path) => new(path, FileMode.Open, FileAccess.Read,
+        FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+
+    public static Scan File(string path, Expression expr, bool sameLine,
+        ManualResetEventSlim gate, CancellationToken token)
+    {
+        using var stream = Open(path);
+        using var reader = new StreamReader(stream, Encoding.UTF8, true, 4096);
+        return Read(reader, expr, sameLine, null, gate, token);
+    }
+
+    public static Preview Load(string path, Expression? expr, bool sameLine, CancellationToken token)
+    {
+        using var stream = Open(path);
+        if (stream.Length > PreviewBytes) return new("", [], "Over 8 MB. Open in your external editor to view this file.");
+        using var reader = new StreamReader(stream, Encoding.UTF8, true, 16 * 1024);
+        var text = reader.ReadToEnd();
+        token.ThrowIfCancellationRequested();
+        var hits = new List<Hit>();
+        using var source = new StringReader(text);
+        var result = Read(source, expr, sameLine, hits, null, token);
+        if (result.Binary) return new("", [], "Binary or unsupported encoding. No text preview.");
+        if (!result.Matches) return new(text, [], "This file no longer matches the search.");
+        hits.Sort((a, b) => a.Line == b.Line ? a.Column.CompareTo(b.Column) : a.Line.CompareTo(b.Line));
+        return new(text, hits, result.Count > HitLimit ? $"Navigation limited to {HitLimit:N0} hits." : "");
+    }
+
+    private static Scan Read(TextReader reader, Expression? expr, bool sameLine, List<Hit>? hits,
+        ManualResetEventSlim? gate, CancellationToken token)
+    {
+        bool[] flags = new bool[expr?.Count ?? 0], seen = new bool[flags.Length];
+        bool anyLine = false;
+        long count = 0;
+        int lineNo = 0;
+        // Bound memory on newline-free inputs and check binary content before building long strings.
+        const int blockSize = 8192;
+        const int maxLineChars = 16 * 1024 * 1024;
+        var buffer = ArrayPool<char>.Shared.Rent(blockSize);
+        StringBuilder? partial = null;
+        bool previousCr = false;
+        try
+        {
+            int read;
+            while ((read = reader.Read(buffer, 0, blockSize)) > 0)
+            {
+                token.ThrowIfCancellationRequested();
+                gate?.Wait(token);
+                var block = buffer.AsSpan(0, read);
+                if (block.IndexOfAnyInRange('\0', '\b') >= 0 || block.Contains('\uFFFD'))
+                    return new(false, 0, true);
+                if (expr is null) continue;
+                if (previousCr && block[0] == '\n') block = block[1..];
+                previousCr = buffer[read - 1] == '\r';
+                while (!block.IsEmpty)
+                {
+                    int end = block.IndexOfAny('\r', '\n');
+                    int length = end < 0 ? block.Length : end;
+                    if ((partial?.Length ?? 0) + length > maxLineChars)
+                        throw new IOException("A text line exceeded the 16 million character limit.");
+                    if (end < 0)
+                    {
+                        (partial ??= new StringBuilder()).Append(block);
+                        break;
+                    }
+                    Process(partial == null ? block[..end].ToString() : partial.Append(block[..end]).ToString());
+                    partial = null;
+                    bool crlf = block[end] == '\r' && end + 1 < block.Length && block[end + 1] == '\n';
+                    block = block[(end + (crlf ? 2 : 1))..];
+                }
+            }
+            if (partial is not null) Process(partial.ToString());
+        }
+        finally { ArrayPool<char>.Shared.Return(buffer); }
+        return new(expr is null || (sameLine ? anyLine : expr.Accepts(seen)), count);
+
+        void Process(string line)
+        {
+            token.ThrowIfCancellationRequested();
+            gate?.Wait(token);
+            lineNo++;
+            expr!.Check(line, flags);
+            if (sameLine)
+            {
+                if (!expr.Accepts(flags)) return;
+                anyLine = true;
+            }
+            else
+            {
+                for (int i = 0; i < flags.Length; i++) seen[i] |= flags[i];
+            }
+            count += expr.Collect(line, lineNo, flags, hits, token);
+        }
+    }
+}
+
+#endregion
+
+#region Search workers and directory traversal
+
+public record Result(string Path, long? Hits)
+{
+    public string Name => System.IO.Path.GetFileName(Path);
+    public string Folder => System.IO.Path.GetDirectoryName(Path)!;
+}
+
+public sealed class SearchRun : IDisposable
+{
+    private readonly string[] roots;
+    private readonly Expression? names;
+    private readonly Regex[] folders;
+    private readonly ManualResetEventSlim gate = new(true);
+    private readonly CancellationTokenSource stop = new();
+    private readonly int workers;
+    private readonly ConcurrentQueue<string> issues = new();
+    private int checkedFiles, scanned, binary, excluded, errors, links, found;
+    public int Checked => Volatile.Read(ref checkedFiles);
+    public int Scanned => Volatile.Read(ref scanned);
+    public int Binary => Volatile.Read(ref binary);
+    public int Excluded => Volatile.Read(ref excluded);
+    public int Errors => Volatile.Read(ref errors);
+    public int Links => Volatile.Read(ref links);
+    public int Found => Volatile.Read(ref found);
+    public string[] Issues => issues.ToArray();
+    public Query Query { get; }
+    public Expression? Content { get; }
+    public bool SameLine => Query.ContentMode == MatchMode.Boolean && Query.SameLine;
+    public bool Paused => !gate.IsSet;
+    public bool Cancelled => stop.IsCancellationRequested;
+
+    public SearchRun(Query query, int workers)
+    {
+        if (workers is < 1 or > 64) throw new ArgumentException("Choose between 1 and 64 workers.");
+        this.workers = workers;
+        Query = query;
+        roots = Expression.Parts(query.Roots).Select(r => Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(Environment.ExpandEnvironmentVariables(r.Trim('"'))))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (roots.Length == 0) throw new ArgumentException("Choose a folder to search.");
+        foreach (var root in roots)
+            if (!Directory.Exists(root) && !File.Exists(root))
+                throw new ArgumentException($"Cannot access this location: {root}");
+        names = string.IsNullOrWhiteSpace(query.Names) ? null : new(query.Names, query.NameMode, query.NameCase);
+        Content = query.Content.Length == 0 ? null : new(query.Content, query.ContentMode, query.ContentCase);
+        folders = Expression.Parts(query.Exclusions).Select(mask => Expression.Pattern(
+            @"(?:\A|\\)" + Expression.Glob(mask.Replace('/', '\\').TrimEnd('\\')) + @"\z", false)).ToArray();
+    }
+
+    public void Pause() => gate.Reset();
+    public void Resume() => gate.Set();
+    public void Cancel() => stop.Cancel();
+
+    private void Report(string path, Exception ex)
+    {
+        if (Interlocked.Increment(ref errors) <= 100)
+            issues.Enqueue($"{path} — {ex.Message}");
+    }
+
+    private static bool Skippable(Exception ex) => ex is IOException or UnauthorizedAccessException
+        or RegexMatchTimeoutException or System.Security.SecurityException;
+
+    public async Task ExecuteAsync(Func<Result, CancellationToken, ValueTask> emit)
+    {
+        var token = stop.Token;
+        var queue = Channel.CreateBounded<string>(new BoundedChannelOptions(512) { SingleWriter = true });
+        async Task Produce()
+        {
+            try
+            {
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var pending = new Stack<string>(roots.Reverse());
+                while (pending.TryPop(out var dir))
+                {
+                    gate.Wait(token);
+                    if (!visited.Add(dir)) continue;
+                    try
+                    {
+                        if (!Directory.Exists(dir))
+                        {
+                            if (File.Exists(dir)) await QueueFile(dir);
+                            else throw new DirectoryNotFoundException("Folder unavailable.");
+                            continue;
+                        }
+                        if (folders.Any(mask => mask.IsMatch(dir))) { Interlocked.Increment(ref excluded); continue; }
+                        foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                        {
+                            gate.Wait(token);
+                            try
+                            {
+                                var attributes = item.Attributes;
+                                if ((attributes & FileAttributes.Directory) == 0)
+                                    await QueueFile(item.FullName);
+                                else if (Query.Recursive)
+                                {
+                                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                                        Interlocked.Increment(ref links);
+                                    else pending.Push(item.FullName);
+                                }
+                            }
+                            catch (Exception ex) when (Skippable(ex)) { Report(item.FullName, ex); }
+                        }
+                    }
+                    catch (Exception ex) when (Skippable(ex)) { Report(dir, ex); }
+                }
+            }
+            finally { queue.Writer.TryComplete(); }
+
+            async ValueTask QueueFile(string path)
+            {
+                Interlocked.Increment(ref checkedFiles);
+                if (names is null || names.IsMatch(Path.GetFileName(path)))
+                    await queue.Writer.WriteAsync(path, token);
+            }
+        }
+
+        async Task Consume()
+        {
+            await foreach (var path in queue.Reader.ReadAllAsync(token))
+            {
+                gate.Wait(token);
+                Scan? scan = null;
+                if (Content is not null)
+                {
+                    try { scan = TextSearch.File(path, Content, SameLine, gate, token); }
+                    catch (Exception ex) when (Skippable(ex)) { Report(path, ex); continue; }
+                    Interlocked.Increment(ref scanned);
+                    if (scan.Binary) Interlocked.Increment(ref binary);
+                    if (!scan.Matches) continue;
+                }
+                gate.Wait(token);
+                await emit(new Result(path, scan?.Count), token);
+                Interlocked.Increment(ref found);
+            }
+        }
+
+        async Task Guard(Func<Task> action)
+        {
+            try { await action(); }
+            catch (OperationCanceledException) when (Cancelled) { }
+            catch { Cancel(); throw; }
+        }
+        var tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(() => Guard(Consume))).ToList();
+        tasks.Add(Task.Run(() => Guard(Produce)));
+        await Task.WhenAll(tasks);
+    }
+
+    public void Dispose()
+    {
+        gate.Dispose();
+        stop.Dispose();
+    }
+}
+
+#endregion
+
+#region Preferences and history
+
+public sealed class Preferences
+{
+    public int Workers { get; set; } = 2;
+    public string Editor { get; set; } = FindCode();
+    public string Arguments { get; set; } = "--goto \"{file}:{line}:{column}\"";
+    public List<Query> History { get; set; } = [];
+    public SortedDictionary<string, Query> Favorites { get; set; } = [];
+    public SortedDictionary<string, string> Filters { get; set; } = [];
+
+    private static string FindCode()
+    {
+        foreach (string path in new[] {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Microsoft VS Code", "Code.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft VS Code", "Code.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft VS Code", "Code.exe") })
+            if (File.Exists(path)) return path;
+        return "";
+    }
+
+    public ProcessStartInfo EditorCommand(string file, int line, int column)
+    {
+        if (!File.Exists(Editor)) throw new ArgumentException("Choose an editor executable in Settings.");
+        if (!Arguments.Contains("{file}")) throw new ArgumentException("Editor arguments must include {file}.");
+        return new ProcessStartInfo(Editor, Arguments.Replace("{line}", line.ToString())
+            .Replace("{column}", column.ToString()).Replace("{file}", file)) { UseShellExecute = false };
+    }
+
+    public void Remember(Query item)
+    {
+        History.RemoveAll(q => q == item);
+        History.Insert(0, item);
+        if (History.Count > 20) History.RemoveRange(20, History.Count - 20);
+    }
+
+    public static Preferences Load(string file)
+    {
+        if (!File.Exists(file)) return new();
+        var data = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(file));
+        if (data is null || data.Workers is < 1 or > 64 || data.History is null ||
+            data.Filters is null || data.Favorites is null || data.Arguments is null || data.Editor is null)
+            throw new InvalidDataException("Invalid settings.");
+        return data;
+    }
+
+    public void Save(string file)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temp, file, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+}
+
+#endregion
+
+#region Main window and match highlighting
+
+public partial class MainWindow : Window
+{
+    private readonly string settingsPath;
+    private Preferences prefs;
+    private readonly ObservableCollection<Result> rows = [];
+    private readonly DispatcherTimer pump = new() { Interval = TimeSpan.FromMilliseconds(60) };
+    private readonly Stopwatch watch = new();
+    private SearchRun? run;
+    private Channel<Result>? pending;
+    private bool active;
+    private bool closing;
+    private string state = "Ready";
+    private CancellationTokenSource? previewStop;
+    private readonly HitColorizer colors = new();
+    private int current = -1;
+    private List<Hit> hits = [];
+
+    public MainWindow() : this(Path.Combine(Environment.GetFolderPath(
+        Environment.SpecialFolder.LocalApplicationData), "TextSearchV3", "settings.json")) { }
+
+    public MainWindow(string settingsFile)
+    {
+        settingsPath = settingsFile;
+        InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        try { prefs = Preferences.Load(settingsPath); }
+        catch (Exception e)
+        {
+            prefs = new();
+            Status.Text = "Settings could not be loaded. " + e.Message;
+        }
+        NameMode.ItemsSource = new[] { "Wildcards", "Plain text", "Whole word", "Regex", "Boolean" };
+        ContentMode.ItemsSource = new[] { "Plain text", "Whole word", "Regex", "Boolean" };
+        Apply(prefs.History.FirstOrDefault() ?? new Query());
+        Results.ItemsSource = rows;
+        Viewer.TextArea.TextView.LineTransformers.Add(colors);
+        Viewer.Options.EnableHyperlinks = false;
+        Viewer.Options.EnableEmailHyperlinks = false;
+        pump.Tick += (_, _) => Flush();
+        UpdateWorkers();
+        Loaded += (_, _) => { if (Roots.Text.Length == 0) Roots.Focus(); else ContentTerm.Focus(); };
+    }
+
+    private Query ReadCriteria() => new(Roots.Text, Names.Text, ContentTerm.Text, Exclusions.Text,
+        (MatchMode)NameMode.SelectedIndex, (MatchMode)(ContentMode.SelectedIndex + 1),
+        NameCase.IsChecked == true, ContentCase.IsChecked == true,
+        Recursive.IsChecked == true, Scope.SelectedIndex == 1);
+
+    private void Apply(Query q)
+    {
+        Roots.Text = q.Roots;
+        Names.Text = q.Names;
+        ContentTerm.Text = q.Content;
+        Exclusions.Text = q.Exclusions;
+        NameMode.SelectedIndex = (int)q.NameMode;
+        ContentMode.SelectedIndex = (int)q.ContentMode - 1;
+        NameCase.IsChecked = q.NameCase;
+        ContentCase.IsChecked = q.ContentCase;
+        Recursive.IsChecked = q.Recursive;
+        Scope.SelectedIndex = q.SameLine ? 1 : 0;
+    }
+
+    private void ModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (Scope != null) Scope.Visibility = ContentMode.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateWorkers() => WorkerInfo.Text = prefs.Workers == 1 ? "1 worker" : $"{prefs.Workers} workers";
+    private void Alert(string message) => MessageBox.Show(this, message, "TextSearchV3", MessageBoxButton.OK, MessageBoxImage.Information);
+    private void Save()
+    {
+        try { prefs.Save(settingsPath); }
+        catch (Exception e) { Alert("Could not save settings. " + e.Message); }
+    }
+
+    private void SetActive(bool running)
+    {
+        active = running;
+        Criteria.IsEnabled = Start.IsEnabled = !running;
+        Pause.IsEnabled = Stop.IsEnabled = running;
+        Pause.Content = "Pause";
+        Details.IsEnabled = true;
+        StatusLight.Fill = running ? Brushes.DodgerBlue : Brushes.SeaGreen;
+    }
+
+    private async void StartClick(object sender, RoutedEventArgs e)
+    {
+        if (active) return;
+        SearchRun next;
+        try { next = new SearchRun(ReadCriteria(), prefs.Workers); }
+        catch (Exception ex) { Alert(ex.Message); return; }
+        run?.Dispose();
+        run = next;
+        prefs.Remember(run.Query);
+        Save();
+        rows.Clear();
+        Results.SelectedItem = null;
+        EmptyResults.Visibility = Visibility.Visible;
+        EmptyTitle.Text = "Searching…";
+        EmptyHint.Text = "Results appear as files are found.";
+        state = "Searching";
+        SetActive(true);
+        watch.Restart();
+        // Backpressure keeps discovery from queuing an entire drive for the UI.
+        pending = Channel.CreateBounded<Result>(new BoundedChannelOptions(2048) { SingleReader = true });
+        pump.Start();
+        Flush();
+        try
+        {
+            await run.ExecuteAsync(pending.Writer.WriteAsync);
+            while (pending.Reader.TryPeek(out _) && !closing)
+            {
+                Flush();
+                await Dispatcher.Yield(DispatcherPriority.Background);
+            }
+            state = run.Cancelled ? "Stopped" : "Completed";
+        }
+        catch (Exception ex)
+        {
+            state = "Failed";
+            if (!closing) Alert(ex.Message);
+        }
+        finally
+        {
+            pump.Stop();
+            watch.Stop();
+            if (closing) run.Dispose();
+            else
+            {
+                SetActive(false);
+                if (state != "Completed" || run.Errors > 0) StatusLight.Fill = Brushes.DarkOrange;
+                EmptyTitle.Text = state == "Completed" ? "No matching files" : state;
+                EmptyHint.Text = run.Errors == 0 ? "Check your criteria or search another folder." : "Some items were unavailable. See Details.";
+                Flush();
+                if (rows.Count > 0 && Results.SelectedItem is null) Results.SelectedIndex = 0;
+            }
+        }
+    }
+
+    private void Flush()
+    {
+        if (run is null || pending is null) return;
+        for (int i = 0; i < 500 && pending.Reader.TryRead(out var item); i++) rows.Add(item);
+        if (rows.Count != 0) EmptyResults.Visibility = Visibility.Collapsed;
+        ResultsTitle.Text = $"Results   {rows.Count:N0}";
+        Status.Text = $"{state}   •   {run.Checked:N0} checked   •   {run.Scanned:N0} read   •   {run.Binary:N0} binary / unsupported   •   {run.Excluded:N0} excluded folders   •   {run.Links:N0} links skipped   •   {run.Errors:N0} errors";
+        Status.ToolTip = Status.Text;
+        Elapsed.Text = $"{watch.Elapsed.TotalSeconds:N2} s";
+    }
+
+    private void PauseClick(object sender, RoutedEventArgs e)
+    {
+        if (!active || run is null) return;
+        if (run.Paused) { run.Resume(); state = "Searching"; Pause.Content = "Pause"; }
+        else { run.Pause(); state = "Paused"; Pause.Content = "Resume"; }
+        Flush();
+    }
+
+    private void StopClick(object sender, RoutedEventArgs e)
+    {
+        if (!active) return;
+        Stop.IsEnabled = Pause.IsEnabled = false;
+        state = "Stopping";
+        run!.Cancel();
+        Flush();
+    }
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        closing = true;
+        pump.Stop();
+        previewStop?.Cancel();
+        if (active) run?.Cancel(); else run?.Dispose();
+    }
+
+    private async void SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        previewStop?.Cancel();
+        var row = Results.SelectedItem as Result;
+        Copy.IsEnabled = OpenEditor.IsEnabled = row != null;
+        Prev.IsEnabled = Next.IsEnabled = false;
+        FileTitle.Text = row?.Name ?? "Preview";
+        FileTitle.ToolTip = row?.Path;
+        Notice.Visibility = Visibility.Collapsed;
+        HitInfo.Text = "";
+        current = -1;
+        hits = [];
+        colors.Reset(hits);
+        Viewer.SyntaxHighlighting = null;
+        Viewer.Text = "";
+        EmptyViewer.Visibility = Visibility.Visible;
+        PreviewHint.Text = row is null ? "Select a file to preview its contents." : "Loading…";
+        if (row is null || run is null) return;
+        var query = run.Content;
+        var sameLine = run.SameLine;
+        using var source = new CancellationTokenSource();
+        previewStop = source;
+        try
+        {
+            var preview = await Task.Run(() => TextSearch.Load(row.Path, query, sameLine, source.Token));
+            if (source.IsCancellationRequested) return;
+            EmptyViewer.Visibility = Visibility.Collapsed;
+            if (preview.Notice.Length > 0)
+            {
+                Notice.Text = preview.Notice;
+                Notice.Visibility = Visibility.Visible;
+            }
+            hits = preview.Hits;
+            colors.Reset(hits);
+            Viewer.SyntaxHighlighting = HighlightingManager.Instance.GetDefinitionByExtension(Path.GetExtension(row.Name).ToLowerInvariant());
+            Viewer.Text = preview.Text;
+            Viewer.ScrollToHome();
+            if (hits.Count > 0)
+            {
+                Prev.IsEnabled = Next.IsEnabled = true;
+                Navigate(1);
+            }
+            else HitInfo.Text = query == null ? "" : "0 hits";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!source.IsCancellationRequested)
+            {
+                PreviewHint.Text = "Preview unavailable";
+                Notice.Text = ex.Message;
+                Notice.Visibility = Visibility.Visible;
+            }
+        }
+        finally { if (previewStop == source) previewStop = null; }
+    }
+
+    private void Navigate(int direction)
+    {
+        if (hits.Count == 0) return;
+        current = (current + direction + hits.Count) % hits.Count;
+        var target = hits[current];
+        colors.Active = target;
+        Viewer.TextArea.Caret.Offset = Viewer.Document.GetOffset(target.Line, target.Column);
+        Viewer.TextArea.TextView.Redraw();
+        Viewer.ScrollTo(target.Line, target.Column);
+        HitInfo.Text = $"{current + 1:N0} / {hits.Count:N0}";
+    }
+
+    private void NextClick(object sender, RoutedEventArgs e) => Navigate(1);
+    private void PrevClick(object sender, RoutedEventArgs e) => Navigate(-1);
+
+    private void CopyClick(object sender, RoutedEventArgs e)
+    {
+        if (Results.SelectedItem is not Result row) return;
+        try { Clipboard.SetText(row.Path); }
+        catch (Exception ex) { Alert(ex.Message); }
+    }
+
+    private void ResultDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject source && ItemsControl.ContainerFromElement(Results, source) is DataGridRow)
+            EditorClick(sender, e);
+    }
+
+    private void EditorClick(object sender, RoutedEventArgs e)
+    {
+        if (Results.SelectedItem is not Result row) return;
+        if (!File.Exists(prefs.Editor) && !EditSettings()) return;
+        try
+        {
+            if (!File.Exists(row.Path)) throw new FileNotFoundException("File is no longer available.");
+            var caret = Viewer.TextArea.Caret;
+            Process.Start(prefs.EditorCommand(row.Path, caret.Line, caret.Column))?.Dispose();
+        }
+        catch (Exception ex) { Alert(ex.Message); }
+    }
+
+    private void ExploreClick(object sender, RoutedEventArgs e)
+    {
+        if (Results.SelectedItem is not Result row) return;
+        try { Process.Start("explorer.exe", $"/select,\"{row.Path}\"")?.Dispose(); }
+        catch (Exception ex) { Alert(ex.Message); }
+    }
+
+    private void Shortcut(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F3) Navigate(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1);
+        else if (e.Key == Key.Escape && active) StopClick(sender, e);
+        else if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control) EditorClick(sender, e);
+        else if (e.Key == Key.F1) HelpClick(sender, e);
+        else if (e.Key == Key.F5 || (e.Key == Key.Enter && Keyboard.FocusedElement is TextBox && Criteria.IsKeyboardFocusWithin))
+            StartClick(sender, e);
+        else return;
+        e.Handled = true;
+    }
+}
+
+internal sealed class HitColorizer : DocumentColorizingTransformer
+{
+    private ILookup<int, Hit> lines = Array.Empty<Hit>().ToLookup(h => h.Line);
+    public Hit Active { get; set; }
+    public void Reset(IEnumerable<Hit> hits)
+    {
+        lines = hits.ToLookup(h => h.Line);
+        Active = default;
+    }
+    protected override void ColorizeLine(DocumentLine line)
+    {
+        if (Active.Line == line.LineNumber && line.Length != 0)
+            ChangeLinePart(line.Offset, line.EndOffset, el => el.TextRunProperties.SetBackgroundBrush(Brushes.LemonChiffon));
+        foreach (var hit in lines[line.LineNumber])
+        {
+            int start = line.Offset + hit.Column - 1;
+            if (hit.Length == 0 || start + hit.Length > line.EndOffset) continue;
+            ChangeLinePart(start, start + hit.Length, el =>
+            {
+                el.TextRunProperties.SetBackgroundBrush(hit == Active ? Brushes.Aquamarine : Brushes.Gold);
+                el.TextRunProperties.SetForegroundBrush(Brushes.Black);
+            });
+        }
+    }
+}
+
+#endregion
+
+#region Dialogs and menus
+
+public partial class MainWindow
+{
+    private void BrowseClick(object sender, RoutedEventArgs e)
+    {
+        var picker = new OpenFolderDialog { Multiselect = true, Title = "Choose one or more search folders" };
+        var first = Expression.Parts(Roots.Text).FirstOrDefault();
+        if (Directory.Exists(first)) picker.InitialDirectory = first;
+        if (picker.ShowDialog(this) == true) Roots.Text = string.Join("; ", picker.FolderNames);
+    }
+
+    private void ResetClick(object sender, RoutedEventArgs e) => Apply(new Query());
+
+    private static MenuItem Item(string label, Action click, bool enabled = true)
+    {
+        var item = new MenuItem { Header = new TextBlock { Text = label, MaxWidth = 620, TextTrimming = TextTrimming.CharacterEllipsis },
+            IsEnabled = enabled, ToolTip = label };
+        item.Click += (_, _) => click();
+        return item;
+    }
+
+    private static ContextMenu Menu(object sender) => new()
+    {
+        PlacementTarget = (UIElement)sender, Placement = PlacementMode.Bottom
+    };
+
+    private void HistoryClick(object sender, RoutedEventArgs e)
+    {
+        var menu = Menu(sender);
+        foreach (var q in prefs.History)
+            menu.Items.Add(Item($"{q.Names}   {q.Content}   —   {q.Roots}", () => Apply(q), !active));
+        if (prefs.History.Count > 0) menu.Items.Add(new Separator());
+        menu.Items.Add(Item("Clear history", () => { prefs.History.Clear(); Save(); }, prefs.History.Count != 0));
+        menu.IsOpen = true;
+    }
+
+    private void FavoritesClick(object sender, RoutedEventArgs e) =>
+        SavedMenu(sender, prefs.Favorites, "favorite", ReadCriteria(), Apply);
+
+    private void FiltersClick(object sender, RoutedEventArgs e) =>
+        SavedMenu(sender, prefs.Filters, "filter", Exclusions.Text, text => Exclusions.Text = text);
+
+    private void SavedMenu<T>(object sender, SortedDictionary<string, T> saved, string kind, T value, Action<T> apply)
+    {
+        var menu = Menu(sender);
+        menu.Items.Add(Item($"Save current {kind}…", () =>
+        {
+            var name = new TextBox { MaxLength = 80 };
+            var panel = new StackPanel();
+            panel.Children.Add(LabelFor("Name"));
+            panel.Children.Add(name);
+            var dialog = Dialog("Save " + kind, panel, 400);
+            dialog.Loaded += (_, _) => name.Focus();
+            Buttons(panel, dialog, () =>
+            {
+                var key = name.Text.Trim();
+                if (key.Length == 0) return "Enter a name.";
+                if (saved.ContainsKey(key) && MessageBox.Show(dialog, $"Replace “{key}”?", "Confirm",
+                    MessageBoxButton.YesNo) != MessageBoxResult.Yes) return "";
+                saved[key] = value;
+                Save();
+                return null;
+            });
+            dialog.ShowDialog();
+        }, !active && (value is not string str || !string.IsNullOrWhiteSpace(str))));
+        if (saved.Count > 0)
+        {
+            menu.Items.Add(new Separator());
+            var remove = new MenuItem { Header = "Remove…" };
+            foreach (var (key, entry) in saved)
+            {
+                var item = Item(key, () => apply(entry), !active);
+                item.ToolTip = entry?.ToString();
+                menu.Items.Add(item);
+                remove.Items.Add(Item(key, () => { saved.Remove(key); Save(); }));
+            }
+            menu.Items.Add(new Separator());
+            menu.Items.Add(remove);
+        }
+        menu.IsOpen = true;
+    }
+
+    private Window Dialog(string title, StackPanel panel, int width)
+    {
+        panel.Margin = new Thickness(20, 12, 20, 18);
+        return new Window { Owner = this, Title = title, Width = width, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize, SizeToContent = SizeToContent.Height, Content = panel,
+            Background = Brushes.White, FontSize = 13, Foreground = Foreground, ShowInTaskbar = false };
+    }
+
+    private static TextBlock LabelFor(string label) => new() { Text = label, FontWeight = FontWeights.SemiBold,
+        Margin = new Thickness(0, 9, 0, 6), TextWrapping = TextWrapping.Wrap };
+
+    private void Buttons(StackPanel panel, Window window, Func<string?> validate)
+    {
+        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 16, 0, 0) };
+        var save = new Button { Content = "Save", Style = (Style)FindResource("Primary"), IsDefault = true,
+            Margin = new Thickness(8, 0, 0, 0), MinWidth = 80 };
+        save.Click += (_, _) =>
+        {
+            var message = validate();
+            if (message == null) window.DialogResult = true;
+            else if (message.Length > 0) MessageBox.Show(window, message, window.Title);
+        };
+        footer.Children.Add(new Button { Content = "Cancel", IsCancel = true });
+        footer.Children.Add(save);
+        panel.Children.Add(footer);
+    }
+
+    private void SettingsClick(object sender, RoutedEventArgs e) => EditSettings();
+
+    private bool EditSettings()
+    {
+        var panel = new StackPanel();
+        var dialog = Dialog("Settings", panel, 570);
+        var workers = new TextBox { Text = prefs.Workers.ToString(), MaxLength = 2, Width = 68, HorizontalAlignment = HorizontalAlignment.Left };
+        var editor = new TextBox { Text = prefs.Editor };
+        var args = new TextBox { Text = prefs.Arguments };
+        var browse = new Button { Content = "Browse…", Margin = new Thickness(8, 0, 0, 0) };
+        var path = new DockPanel();
+        DockPanel.SetDock(browse, Dock.Right);
+        path.Children.Add(browse);
+        path.Children.Add(editor);
+        browse.Click += (_, _) =>
+        {
+            var picker = new OpenFileDialog { Filter = "Applications (*.exe)|*.exe" };
+            if (picker.ShowDialog(dialog) == true) editor.Text = picker.FileName;
+        };
+        panel.Children.Add(LabelFor("Concurrent file-search workers (1–64)"));
+        panel.Children.Add(workers);
+        panel.Children.Add(new TextBlock { Text = "Applies to the next search. Windows schedules the workers.", Margin = new Thickness(0, 5, 0, 4) });
+        panel.Children.Add(LabelFor("External editor executable"));
+        panel.Children.Add(path);
+        panel.Children.Add(LabelFor("Arguments"));
+        panel.Children.Add(args);
+        panel.Children.Add(new TextBlock { Text = "VS Code     --goto \"{file}:{line}:{column}\"\nNotepad++     -n{line} -c{column} \"{file}\"\nOther editors     \"{file}\"",
+            Margin = new Thickness(0, 8, 0, 0), LineHeight = 20, Foreground = (Brush)FindResource("Dim") });
+        Buttons(panel, dialog, () =>
+        {
+            if (!int.TryParse(workers.Text, out int n) || n is < 1 or > 64) return "Enter a worker count from 1 to 64.";
+            var exe = editor.Text.Trim().Trim('"');
+            if (exe.Length > 0 && (!File.Exists(exe) || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
+                return "Select a valid editor .exe file.";
+            if (!args.Text.Contains("{file}")) return "Include {file} in the arguments.";
+            prefs.Workers = n;
+            prefs.Editor = exe;
+            prefs.Arguments = args.Text;
+            UpdateWorkers();
+            Save();
+            return null;
+        });
+        return dialog.ShowDialog() == true;
+    }
+
+    private void Info(string title, string text)
+    {
+        var panel = new StackPanel();
+        var dialog = Dialog(title, panel, 680);
+        panel.Children.Add(new TextBox { Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+            BorderThickness = new Thickness(0), MaxHeight = Math.Min(SystemParameters.WorkArea.Height * .65, 550),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 6, 4, 10) });
+        panel.Children.Add(new Button { Content = "Close", IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right, MinWidth = 84 });
+        dialog.ShowDialog();
+    }
+
+    private void DetailsClick(object sender, RoutedEventArgs e)
+    {
+        if (run == null) return;
+        var q = run.Query;
+        Info("Search details", $"{Status.Text}\n\nLook in     {q.Roots}\nFile name     {q.Names}  ({q.NameMode})\nContaining text     {q.Content}  ({q.ContentMode})\nExclude folders     {q.Exclusions}\n\nDirectory links are skipped to prevent cycles. Binary or unsupported content is skipped only when searching text.\n\nErrors (first 100)\n" +
+            (run.Errors == 0 ? "None" : string.Join("\n", run.Issues)));
+    }
+
+    private void HelpClick(object sender, RoutedEventArgs e) => Info("Search help", """
+        FILE NAME
+        *.cs;*.xaml;!*.g.cs    Include C# and XAML files except generated C#.
+        Wildcards match the full name. * matches any sequence and ? matches one character. Prefix an exclusion with ! or NOT: in each mask.
+
+        CONTAINING TEXT
+        Leave blank for filename-only searches. Plain text matches substrings, Whole word uses word boundaries, and .NET regex runs on each line.
+        Boolean example    ("invalid operation" OR exception) AND NOT debug
+        Operators are uppercase. Adjacent terms imply AND. Whole file permits terms on different lines. Same line requires the complete expression on a line. Negative-only matches may have zero hits.
+
+        LOCATIONS AND EXCLUSIONS
+        Separate search roots and excluded folder patterns with semicolons.
+        .git;bin;obj;build*    Skip matching folders at any level, case-insensitively.
+        Saved filters store the exclusion field. Favorites store all criteria.
+
+        KEYBOARD
+        Enter or F5    Search                 Esc    Stop
+        F3 / Shift+F3    Next / previous hit
+        Ctrl+Enter    Open in editor at the caret
+        Double-click a result to open it. Right-click for file actions.
+        """);
+}
+
+#endregion
