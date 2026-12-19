@@ -5,6 +5,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Enumeration;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -35,7 +36,8 @@ public enum MatchMode { Wildcards, PlainText, WholeWord, Regex, Boolean }
 public sealed record Query(
     string Roots = "", string Names = "*", string Content = "", string Exclusions = "",
     MatchMode NameMode = MatchMode.Wildcards, MatchMode ContentMode = MatchMode.PlainText,
-    bool NameCase = false, bool ContentCase = false, bool Recursive = true, bool SameLine = false);
+    bool NameCase = false, bool ContentCase = false, bool Recursive = true, bool SameLine = false,
+    bool StopAfterFirstMatch = true);
 
 public readonly record struct Hit(int Line, int Column, int Length);
 
@@ -47,12 +49,32 @@ public sealed class Expression
     private readonly bool sensitive;
     public int Count => terms.Count;
 
-    private sealed class Term(string value, bool sensitive, Regex? regex)
+    private readonly bool wildcard;
+
+    private sealed class Term(string value, bool sensitive, Regex? regex, bool mask = false)
     {
         private readonly StringComparison comparison = sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        public bool Matches(string text) => regex?.IsMatch(text) ?? text.Contains(value, comparison);
+        // Only edge stars can be reduced to literal comparisons. Preserve invariant
+        // regex case folding for non-ASCII names and the dot/newline rule.
+        private readonly string? literal = mask ? SimpleLiteral(value) : null;
+        private static string? SimpleLiteral(string pattern)
+        {
+            var part = pattern.Trim('*');
+            return part.AsSpan().IndexOfAny('*', '?') < 0 && Ascii.IsValid(part) ? part : null;
+        }
 
-        public long Collect(string line, int number, List<Hit>? hits, CancellationToken token)
+        public bool Matches(ReadOnlySpan<char> text)
+        {
+            if (regex is null) return text.Contains(value, comparison);
+            if (literal is null || text.Contains('\n') ||
+                (comparison == StringComparison.OrdinalIgnoreCase && !Ascii.IsValid(text)))
+                return regex.IsMatch(text);
+            if (value[0] == '*')
+                return value[^1] == '*' ? text.Contains(literal, comparison) : text.EndsWith(literal, comparison);
+            return value[^1] == '*' ? text.StartsWith(literal, comparison) : text.Equals(literal, comparison);
+        }
+
+        public long Collect(ReadOnlySpan<char> line, int number, List<Hit>? hits, CancellationToken token)
         {
             long count = 0;
             if (regex is not null)
@@ -67,8 +89,11 @@ public sealed class Expression
             else
             {
                 int at = 0;
-                while ((at = line.IndexOf(value, at, comparison)) >= 0)
+                while (at < line.Length)
                 {
+                    int offset = line[at..].IndexOf(value, comparison);
+                    if (offset < 0) break;
+                    at += offset;
                     token.ThrowIfCancellationRequested();
                     if (hits?.Count < TextSearch.HitLimit) hits.Add(new(number, at + 1, value.Length));
                     at += value.Length;
@@ -97,6 +122,7 @@ public sealed class Expression
         }
         else if (mode == MatchMode.Wildcards)
         {
+            wildcard = true;
             var patterns = Parts(value);
             if (patterns.Length == 0) throw new ArgumentException("Enter a filename pattern.");
             foreach (var part in patterns)
@@ -133,31 +159,42 @@ public sealed class Expression
     private Func<bool[], bool> Add(string value, bool include, Regex? regex = null)
     {
         int index = terms.Count;
-        terms.Add(new Term(value, sensitive, regex));
+        terms.Add(new Term(value, sensitive, regex, wildcard));
         if (include) positive.Add(index);
         return flags => flags[index];
     }
 
-    public bool IsMatch(string text)
+    public bool IsMatch(ReadOnlySpan<char> text) => IsMatch(text, null);
+
+    internal bool IsMatch(ReadOnlySpan<char> text, bool[]? scratch)
     {
         if (Count == 1 && positive.Count == 1) return terms[0].Matches(text);
-        var flags = new bool[Count];
+        var flags = scratch ?? new bool[Count];
         Check(text, flags);
         return evaluate(flags);
     }
 
-    public void Check(string text, bool[] flags)
+    public void Check(ReadOnlySpan<char> text, bool[] flags)
     {
         for (int i = 0; i < Count; i++) flags[i] = terms[i].Matches(text);
     }
 
     public bool Accepts(bool[] flags) => evaluate(flags);
 
-    public long Collect(string text, int line, bool[] flags, List<Hit>? hits, CancellationToken token)
+    public long Collect(ReadOnlySpan<char> text, int line, bool[] flags, List<Hit>? hits, CancellationToken token)
     {
         long count = 0;
-        foreach (int i in positive)
-            if (flags[i]) count += terms[i].Collect(text, line, hits, token);
+        for (int i = 0; i < Count; i++)
+        {
+            if (!positive.Contains(i))
+            {
+                flags[i] = terms[i].Matches(text);
+                continue;
+            }
+            long found = terms[i].Collect(text, line, hits, token);
+            flags[i] = found != 0;
+            count += found;
+        }
         return count;
     }
 
@@ -395,14 +432,27 @@ public static class TextSearch
         return null;
     }
 
+    // One buffer set per worker, never shared between concurrent reads.
+    internal sealed class Buffers(int terms)
+    {
+        public readonly char[] Block = new char[8192];
+        public readonly bool[] Flags = new bool[terms];
+        public readonly bool[] Seen = new bool[terms];
+        public ArrayBufferWriter<char>? Partial;
+    }
+
     public static Scan File(string path, Expression expr, bool sameLine,
-        ManualResetEventSlim gate, CancellationToken token)
+        ManualResetEventSlim gate, CancellationToken token) =>
+        File(path, expr, sameLine, gate, token, new Buffers(expr.Count), false);
+
+    internal static Scan File(string path, Expression expr, bool sameLine,
+        ManualResetEventSlim gate, CancellationToken token, Buffers buffers, bool firstOnly)
     {
         token.ThrowIfCancellationRequested();
         using var stream = OpenLocal(path, out var state);
         if (stream is null) return new(false, 0, Availability: state);
         using var reader = new StreamReader(stream, Encoding.UTF8, true, 4096);
-        return Read(reader, expr, sameLine, null, gate, token);
+        return Read(reader, expr, sameLine, null, gate, token, buffers, firstOnly);
     }
 
     public static Preview Load(string path, Expression? expr, bool sameLine, CancellationToken token)
@@ -416,7 +466,7 @@ public static class TextSearch
         token.ThrowIfCancellationRequested();
         var hits = new List<Hit>();
         using var source = new StringReader(text);
-        var result = Read(source, expr, sameLine, hits, null, token);
+        var result = Read(source, expr, sameLine, hits, null, token, new Buffers(expr?.Count ?? 0), false);
         if (result.Binary) return new("", [], "Binary or unsupported encoding. No text preview.");
         if (!result.Matches) return new(text, [], "This file no longer matches the search.");
         hits.Sort((a, b) => a.Line == b.Line ? a.Column.CompareTo(b.Column) : a.Line.CompareTo(b.Line));
@@ -424,69 +474,82 @@ public static class TextSearch
     }
 
     private static Scan Read(TextReader reader, Expression? expr, bool sameLine, List<Hit>? hits,
-        ManualResetEventSlim? gate, CancellationToken token)
+        ManualResetEventSlim? gate, CancellationToken token, Buffers buffers, bool firstOnly)
     {
-        bool[] flags = new bool[expr?.Count ?? 0], seen = new bool[flags.Length];
+        var flags = buffers.Flags;
+        var seen = buffers.Seen;
+        Array.Clear(seen);
         bool anyLine = false;
         long count = 0;
         int lineNo = 0;
-        // Bound memory on newline-free inputs and check binary content before building long strings.
-        const int blockSize = 8192;
         const int maxLineChars = 16 * 1024 * 1024;
-        var buffer = ArrayPool<char>.Shared.Rent(blockSize);
-        StringBuilder? partial = null;
+        var buffer = buffers.Block;
+        // Keep small scratch space across files, but release unusually long lines.
+        if (buffers.Partial is { Capacity: > 65536 }) buffers.Partial = null;
+        var partial = buffers.Partial;
+        partial?.ResetWrittenCount();
         bool previousCr = false;
-        try
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
         {
-            int read;
-            while ((read = reader.Read(buffer, 0, blockSize)) > 0)
+            token.ThrowIfCancellationRequested();
+            gate?.Wait(token);
+            var block = buffer.AsSpan(0, read);
+            if (block.IndexOfAnyInRange('\0', '\b') >= 0 || block.Contains('\uFFFD'))
+                return new(false, 0, true);
+            if (expr is null) continue;
+            if (previousCr && block[0] == '\n') block = block[1..];
+            previousCr = buffer[read - 1] == '\r';
+            while (!block.IsEmpty)
             {
-                token.ThrowIfCancellationRequested();
-                gate?.Wait(token);
-                var block = buffer.AsSpan(0, read);
-                if (block.IndexOfAnyInRange('\0', '\b') >= 0 || block.Contains('\uFFFD'))
-                    return new(false, 0, true);
-                if (expr is null) continue;
-                if (previousCr && block[0] == '\n') block = block[1..];
-                previousCr = buffer[read - 1] == '\r';
-                while (!block.IsEmpty)
+                int end = block.IndexOfAny('\r', '\n');
+                int length = end < 0 ? block.Length : end;
+                if ((partial?.WrittenCount ?? 0) + length > maxLineChars)
+                    throw new IOException("A text line exceeded the 16 million character limit.");
+
+                // Complete lines are views into the worker buffer. Copy only split lines.
+                ReadOnlySpan<char> line = block[..length];
+                if (end < 0 || partial is { WrittenCount: > 0 })
                 {
-                    int end = block.IndexOfAny('\r', '\n');
-                    int length = end < 0 ? block.Length : end;
-                    if ((partial?.Length ?? 0) + length > maxLineChars)
-                        throw new IOException("A text line exceeded the 16 million character limit.");
-                    if (end < 0)
-                    {
-                        (partial ??= new StringBuilder()).Append(block);
-                        break;
-                    }
-                    Process(partial == null ? block[..end].ToString() : partial.Append(block[..end]).ToString());
-                    partial = null;
-                    bool crlf = block[end] == '\r' && end + 1 < block.Length && block[end + 1] == '\n';
-                    block = block[(end + (crlf ? 2 : 1))..];
+                    partial ??= buffers.Partial = new ArrayBufferWriter<char>(buffer.Length);
+                    partial.Write(line);
+                    if (end < 0) break;
+                    line = partial.WrittenSpan;
                 }
+                if (Process(line)) return new(true, 1);
+                partial?.ResetWrittenCount();
+                bool crlf = block[end] == '\r' && end + 1 < block.Length && block[end + 1] == '\n';
+                block = block[(end + (crlf ? 2 : 1))..];
             }
-            if (partial is not null) Process(partial.ToString());
         }
-        finally { ArrayPool<char>.Shared.Return(buffer); }
+        if (partial is { WrittenCount: > 0 } && Process(partial.WrittenSpan)) return new(true, 1);
         return new(expr is null || (sameLine ? anyLine : expr.Accepts(seen)), count);
 
-        void Process(string line)
+        bool Process(ReadOnlySpan<char> line)
         {
             token.ThrowIfCancellationRequested();
             gate?.Wait(token);
             lineNo++;
-            expr!.Check(line, flags);
+            if (firstOnly) return expr!.IsMatch(line);
+
+            int savedHits = hits?.Count ?? 0;
+            long lineCount = expr!.Collect(line, lineNo, flags, hits, token);
             if (sameLine)
             {
-                if (!expr.Accepts(flags)) return;
+                if (!expr.Accepts(flags))
+                {
+                    // Only accepted lines contribute to the Boolean preview.
+                    if (hits is not null) hits.RemoveRange(savedHits, hits.Count - savedHits);
+                    return false;
+                }
                 anyLine = true;
             }
             else
             {
                 for (int i = 0; i < flags.Length; i++) seen[i] |= flags[i];
             }
-            count += expr.Collect(line, lineNo, flags, hits, token);
+            count += lineCount;
+            return false;
         }
     }
 }
@@ -495,8 +558,9 @@ public static class TextSearch
 
 #region Search workers and directory traversal
 
-public record Result(string Path, long? Hits)
+public record Result(string Path, long? Hits, bool FirstOnly = false)
 {
+    public string HitsDisplay => FirstOnly ? "1+" : Hits?.ToString("N0") ?? "";
     public string Name => System.IO.Path.GetFileName(Path);
     public string Folder => System.IO.Path.GetDirectoryName(Path)!;
 }
@@ -523,6 +587,8 @@ public sealed class SearchRun : IDisposable
     public Query Query { get; }
     public Expression? Content { get; }
     public bool SameLine => Query.ContentMode == MatchMode.Boolean && Query.SameLine;
+    public bool FirstOnly => Content is not null && Query.StopAfterFirstMatch &&
+        Query.ContentMode is MatchMode.PlainText or MatchMode.WholeWord or MatchMode.Regex;
     public bool Paused => !gate.IsSet;
     public bool Cancelled => stop.IsCancellationRequested;
 
@@ -562,10 +628,12 @@ public sealed class SearchRun : IDisposable
         var queue = Channel.CreateBounded<string>(new BoundedChannelOptions(512) { SingleWriter = true });
         async Task Produce()
         {
+            var nameFlags = names is null ? null : new bool[names.Count];
             try
             {
                 var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var pending = new Stack<string>(roots.Reverse());
+                var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
                 while (pending.TryPop(out var dir))
                 {
                     gate.Wait(token);
@@ -574,8 +642,9 @@ public sealed class SearchRun : IDisposable
                     {
                         if (!Directory.Exists(dir))
                         {
-                            if (File.Exists(dir)) await QueueFile(dir);
-                            else throw new DirectoryNotFoundException("Folder unavailable.");
+                            if (!File.Exists(dir)) throw new DirectoryNotFoundException("Folder unavailable.");
+                            if (MatchesName(Path.GetFileName(dir.AsSpan())))
+                                await queue.Writer.WriteAsync(dir, token);
                             continue;
                         }
                         if (FileAccessPolicy.Inspect(dir) == FileAvailability.Link)
@@ -584,17 +653,15 @@ public sealed class SearchRun : IDisposable
                             continue;
                         }
                         if (folders.Any(mask => mask.IsMatch(dir))) { Interlocked.Increment(ref excluded); continue; }
-                        foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                        var entries = new FileSystemEnumerable<(string Path, bool Directory)>(dir,
+                            static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.IsDirectory), options)
                         {
-                            gate.Wait(token);
-                            try
-                            {
-                                var attributes = item.Attributes;
-                                if ((attributes & FileAttributes.Directory) == 0)
-                                    await QueueFile(item.FullName);
-                                else if (Query.Recursive) pending.Push(item.FullName);
-                            }
-                            catch (Exception ex) when (Skippable(ex)) { Report(item.FullName, ex); }
+                            ShouldIncludePredicate = Include
+                        };
+                        foreach (var item in entries)
+                        {
+                            if (item.Directory) pending.Push(item.Path);
+                            else await queue.Writer.WriteAsync(item.Path, token);
                         }
                     }
                     catch (Exception ex) when (Skippable(ex)) { Report(dir, ex); }
@@ -602,23 +669,31 @@ public sealed class SearchRun : IDisposable
             }
             finally { queue.Writer.TryComplete(); }
 
-            async ValueTask QueueFile(string path)
+            bool Include(ref FileSystemEntry entry)
+            {
+                gate.Wait(token);
+                if (entry.IsDirectory) return Query.Recursive;
+                try { return MatchesName(entry.FileName); }
+                catch (RegexMatchTimeoutException ex) { Report(entry.ToFullPath(), ex); return false; }
+            }
+
+            bool MatchesName(ReadOnlySpan<char> name)
             {
                 Interlocked.Increment(ref checkedFiles);
-                if (names is null || names.IsMatch(Path.GetFileName(path)))
-                    await queue.Writer.WriteAsync(path, token);
+                return names is null || names.IsMatch(name, nameFlags);
             }
         }
 
         async Task Consume()
         {
+            var buffers = Content is null ? null : new TextSearch.Buffers(Content.Count);
             await foreach (var path in queue.Reader.ReadAllAsync(token))
             {
                 gate.Wait(token);
                 Scan? scan = null;
                 if (Content is not null)
                 {
-                    try { scan = TextSearch.File(path, Content, SameLine, gate, token); }
+                    try { scan = TextSearch.File(path, Content, SameLine, gate, token, buffers!, FirstOnly); }
                     catch (Exception ex) when (Skippable(ex)) { Report(path, ex); continue; }
                     if (scan.Availability == FileAvailability.OnlineOnly)
                     {
@@ -635,7 +710,7 @@ public sealed class SearchRun : IDisposable
                     if (!scan.Matches) continue;
                 }
                 gate.Wait(token);
-                await emit(new Result(path, scan?.Count), token);
+                await emit(new Result(path, scan?.Count, FirstOnly), token);
                 Interlocked.Increment(ref found);
             }
         }
@@ -701,9 +776,16 @@ public sealed class Preferences
         if (!File.Exists(file)) return new();
         var data = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(file));
         if (data is null || data.Workers is < 1 or > 64 || data.History is null ||
-            data.Filters is null || data.Favorites is null || data.Arguments is null || data.Editor is null)
+            data.Filters is null || data.Favorites is null || data.Arguments is null || data.Editor is null ||
+            data.History.Any(InvalidQuery) || data.Favorites.Values.Any(InvalidQuery) ||
+            data.Filters.Values.Any(value => value is null))
             throw new InvalidDataException("Invalid settings.");
         return data;
+
+        // JSON can supply null entries and out-of-range numeric enum values.
+        static bool InvalidQuery(Query? q) => q is null || q.Roots is null || q.Names is null ||
+            q.Content is null || q.Exclusions is null || !Enum.IsDefined(q.NameMode) ||
+            !Enum.IsDefined(q.ContentMode) || q.ContentMode == MatchMode.Wildcards;
     }
 
     public void Save(string file)
@@ -770,7 +852,7 @@ public partial class MainWindow : Window
     private Query ReadCriteria() => new(Roots.Text, Names.Text, ContentTerm.Text, Exclusions.Text,
         (MatchMode)NameMode.SelectedIndex, (MatchMode)(ContentMode.SelectedIndex + 1),
         NameCase.IsChecked == true, ContentCase.IsChecked == true,
-        Recursive.IsChecked == true, Scope.SelectedIndex == 1);
+        Recursive.IsChecked == true, Scope.SelectedIndex == 1, FirstMatch.IsChecked == true);
 
     private void Apply(Query q)
     {
@@ -784,11 +866,13 @@ public partial class MainWindow : Window
         ContentCase.IsChecked = q.ContentCase;
         Recursive.IsChecked = q.Recursive;
         Scope.SelectedIndex = q.SameLine ? 1 : 0;
+        FirstMatch.IsChecked = q.StopAfterFirstMatch;
     }
 
     private void ModeChanged(object sender, SelectionChangedEventArgs e)
     {
         if (Scope != null) Scope.Visibility = ContentMode.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+        if (FirstMatch != null) FirstMatch.IsEnabled = ContentMode.SelectedIndex != 3;
     }
 
     private void UpdateWorkers() => WorkerInfo.Text = prefs.Workers == 1 ? "1 worker" : $"{prefs.Workers} workers";
@@ -1239,7 +1323,8 @@ public partial class MainWindow
             $"Cloud files skipped during content search: {run.CloudSkipped:N0}\n" +
             "Online-only files can match by name. Content search, preview and editor launch require local data. " +
             "Listing synced folders can retrieve names and metadata. Junctions and symbolic links are skipped. " +
-            "Binary or unsupported content is skipped only when searching text.\n\nErrors (first 100)\n" +
+              (run.FirstOnly ? "First match per file (1+). Later binary data may go undetected." :
+                  "Binary or unsupported content is skipped only when searching text.") + "\n\nErrors (first 100)\n" +
             (run.Errors == 0 ? "None" : string.Join("\n", run.Issues)));
     }
 
@@ -1250,12 +1335,14 @@ public partial class MainWindow
 
         CONTAINING TEXT
         Leave blank for filename-only searches. Plain text matches substrings, Whole word uses word boundaries, and .NET regex runs on each line.
+        Stop after first match shows 1+ per file and can miss later binary data. Uncheck for exact counts. Boolean searches and previews always scan fully.
         Boolean example    ("invalid operation" OR exception) AND NOT debug
         Operators are uppercase. Adjacent terms imply AND. Whole file permits terms on different lines. Same line requires the complete expression on a line. Negative-only matches may have zero hits.
 
         LOCATIONS AND EXCLUSIONS
         Separate search roots and excluded folder patterns with semicolons.
         .git;bin;obj;build*    Skip matching folders at any level, case-insensitively.
+        *onedrive*;*one drive*;*one - drive*    Skip folder paths containing these names.
         Saved filters store the exclusion field. Favorites store all criteria.
 
         CLOUD FILES

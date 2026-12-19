@@ -8,7 +8,8 @@ public enum MatchMode { Wildcards, PlainText, WholeWord, Regex, Boolean }
 public sealed record Query(
     string Roots = "", string Names = "*", string Content = "", string Exclusions = "",
     MatchMode NameMode = MatchMode.Wildcards, MatchMode ContentMode = MatchMode.PlainText,
-    bool NameCase = false, bool ContentCase = false, bool Recursive = true, bool SameLine = false);
+    bool NameCase = false, bool ContentCase = false, bool Recursive = true, bool SameLine = false,
+    bool StopAfterFirstMatch = true);
 
 public readonly record struct Hit(int Line, int Column, int Length);
 
@@ -20,12 +21,32 @@ public sealed class Expression
     private readonly bool sensitive;
     public int Count => terms.Count;
 
-    private sealed class Term(string value, bool sensitive, Regex? regex)
+    private readonly bool wildcard;
+
+    private sealed class Term(string value, bool sensitive, Regex? regex, bool mask = false)
     {
         private readonly StringComparison comparison = sensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        public bool Matches(string text) => regex?.IsMatch(text) ?? text.Contains(value, comparison);
+        // Only edge stars can be reduced to literal comparisons. Preserve invariant
+        // regex case folding for non-ASCII names and the dot/newline rule.
+        private readonly string? literal = mask ? SimpleLiteral(value) : null;
+        private static string? SimpleLiteral(string pattern)
+        {
+            var part = pattern.Trim('*');
+            return part.AsSpan().IndexOfAny('*', '?') < 0 && Ascii.IsValid(part) ? part : null;
+        }
 
-        public long Collect(string line, int number, List<Hit>? hits, CancellationToken token)
+        public bool Matches(ReadOnlySpan<char> text)
+        {
+            if (regex is null) return text.Contains(value, comparison);
+            if (literal is null || text.Contains('\n') ||
+                (comparison == StringComparison.OrdinalIgnoreCase && !Ascii.IsValid(text)))
+                return regex.IsMatch(text);
+            if (value[0] == '*')
+                return value[^1] == '*' ? text.Contains(literal, comparison) : text.EndsWith(literal, comparison);
+            return value[^1] == '*' ? text.StartsWith(literal, comparison) : text.Equals(literal, comparison);
+        }
+
+        public long Collect(ReadOnlySpan<char> line, int number, List<Hit>? hits, CancellationToken token)
         {
             long count = 0;
             if (regex is not null)
@@ -40,8 +61,11 @@ public sealed class Expression
             else
             {
                 int at = 0;
-                while ((at = line.IndexOf(value, at, comparison)) >= 0)
+                while (at < line.Length)
                 {
+                    int offset = line[at..].IndexOf(value, comparison);
+                    if (offset < 0) break;
+                    at += offset;
                     token.ThrowIfCancellationRequested();
                     if (hits?.Count < TextSearch.HitLimit) hits.Add(new(number, at + 1, value.Length));
                     at += value.Length;
@@ -70,6 +94,7 @@ public sealed class Expression
         }
         else if (mode == MatchMode.Wildcards)
         {
+            wildcard = true;
             var patterns = Parts(value);
             if (patterns.Length == 0) throw new ArgumentException("Enter a filename pattern.");
             foreach (var part in patterns)
@@ -106,31 +131,42 @@ public sealed class Expression
     private Func<bool[], bool> Add(string value, bool include, Regex? regex = null)
     {
         int index = terms.Count;
-        terms.Add(new Term(value, sensitive, regex));
+        terms.Add(new Term(value, sensitive, regex, wildcard));
         if (include) positive.Add(index);
         return flags => flags[index];
     }
 
-    public bool IsMatch(string text)
+    public bool IsMatch(ReadOnlySpan<char> text) => IsMatch(text, null);
+
+    internal bool IsMatch(ReadOnlySpan<char> text, bool[]? scratch)
     {
         if (Count == 1 && positive.Count == 1) return terms[0].Matches(text);
-        var flags = new bool[Count];
+        var flags = scratch ?? new bool[Count];
         Check(text, flags);
         return evaluate(flags);
     }
 
-    public void Check(string text, bool[] flags)
+    public void Check(ReadOnlySpan<char> text, bool[] flags)
     {
         for (int i = 0; i < Count; i++) flags[i] = terms[i].Matches(text);
     }
 
     public bool Accepts(bool[] flags) => evaluate(flags);
 
-    public long Collect(string text, int line, bool[] flags, List<Hit>? hits, CancellationToken token)
+    public long Collect(ReadOnlySpan<char> text, int line, bool[] flags, List<Hit>? hits, CancellationToken token)
     {
         long count = 0;
-        foreach (int i in positive)
-            if (flags[i]) count += terms[i].Collect(text, line, hits, token);
+        for (int i = 0; i < Count; i++)
+        {
+            if (!positive.Contains(i))
+            {
+                flags[i] = terms[i].Matches(text);
+                continue;
+            }
+            long found = terms[i].Collect(text, line, hits, token);
+            flags[i] = found != 0;
+            count += found;
+        }
         return count;
     }
 

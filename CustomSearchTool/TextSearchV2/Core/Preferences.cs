@@ -42,9 +42,16 @@ public sealed class Preferences
         if (!File.Exists(file)) return new();
         var data = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(file));
         if (data is null || data.Workers is < 1 or > 64 || data.History is null ||
-            data.Filters is null || data.Favorites is null || data.Arguments is null || data.Editor is null)
+            data.Filters is null || data.Favorites is null || data.Arguments is null || data.Editor is null ||
+            data.History.Any(InvalidQuery) || data.Favorites.Values.Any(InvalidQuery) ||
+            data.Filters.Values.Any(value => value is null))
             throw new InvalidDataException("Invalid settings.");
         return data;
+
+        // JSON can supply null entries and out-of-range numeric enum values.
+        static bool InvalidQuery(Query? q) => q is null || q.Roots is null || q.Names is null ||
+            q.Content is null || q.Exclusions is null || !Enum.IsDefined(q.NameMode) ||
+            !Enum.IsDefined(q.ContentMode) || q.ContentMode == MatchMode.Wildcards;
     }
 
     public void Save(string file)

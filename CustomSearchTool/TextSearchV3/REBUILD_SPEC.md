@@ -16,9 +16,9 @@
 | --- | --- | --- |
 | A | [Project](#2-project-and-environment), [contracts](#3-public-contracts) | Create the solution, two projects, app startup, empty main window and records. Restore and build. Check for a single generated WPF entry point. |
 | B | [Matching](#4-matching-rules), [scanner](#5-scanning-and-preview-data) | Implement the matcher and scanner. Exercise the expression cases and the hit coordinates in section 11. |
-| C | [Traversal](#6-search-execution), [settings](#7-settings-and-editor) | Implement the concurrent search and preferences. Complete all 37 non-window test cases. |
+| C | [Traversal](#6-search-execution), [settings](#7-settings-and-editor) | Implement the concurrent search and preferences. Complete all 104 non-window test cases. |
 | D | [Layout](#8-window-and-visual-design), [interactions](#9-window-behavior), [dialogs](#10-menus-and-dialogs) | Finish the XAML, single C# file and dialogs. Check each named control and event. |
-| E | [Tests](#11-executable-acceptance-tests) | Add the real-window test. Run all 38 cases together in Release. Inspect the rendered UI. |
+| E | [Tests](#11-executable-acceptance-tests) | Add the 12 real-window cases. Run all 116 cases together in Release. Inspect the rendered UI and report any OS restrictions separately. |
 | F | [Release](#12-build-and-package), [final review](#13-final-review) | Publish, include licenses and the guide, verify the ZIP and report results. |
 
 **Target experience.** Enter `*.cs`, `exception` and a directory, then press Enter. Rows arrive during a recursive scan. When the scan ends the first row is selected unless the user already selected one. The right pane shows its C# source, with a green highlight on `Exception` inside `InvalidOperationException`. F3 advances to the next occurrence. Ctrl+Enter opens the external editor at the caret. Every search uses the current files. There is no index.
@@ -49,6 +49,9 @@ TextSearchV3/
   Tests/
     Search.Tests.csproj
     SearchTests.cs
+    BoundaryTests.cs
+    TraversalTests.cs
+    DifferentialTests.cs
     WindowTests.cs
 ```
 
@@ -89,22 +92,23 @@ Use the following identifiers and member order so the tests and persisted data a
 | 8 | ContentCase | bool | false |
 | 9 | Recursive | bool | true |
 | 10 | SameLine | bool | false |
+| 11 | StopAfterFirstMatch | bool | true |
 
 | Public type | Data in constructor order | Interpretation |
 | --- | --- | --- |
 | `Hit`, readonly record struct | int Line, int Column, int Length | Line and column start at 1. Column and length use UTF-16 code units. |
 | `Scan`, record | bool Matches, long Count, bool Binary default false, FileAvailability Availability default Local | Count can be zero for a qualifying negative query. |
 | `Preview`, record | string Text, List of Hit named Hits, string Notice, FileAvailability Availability default Local | Empty string means no notice. |
-| `Result`, record | string Path, nullable long Hits | Add computed string Name from the leaf filename and Folder from its parent directory. Null hits mean filename-only. |
+| `Result`, record | string Path, nullable long Hits, bool FirstOnly default false | Add computed string Name from the leaf filename and Folder from its parent directory. HitsDisplay returns blank for null Hits (filename-only), `1+` for FirstOnly, or the exact N0-formatted count otherwise. |
 
 ### Callable surface
 
 | Owner | Members and return values |
 | --- | --- |
 | `Expression` | Constructor takes string value, MatchMode mode, bool sensitive. Read-only int Count. Provide three static helpers. Pattern(pattern, sensitive) returns a Regex, Glob(mask) a regex fragment, and Parts(list) a string array. |
-| `Expression` matching | IsMatch(text) returns bool. Check(text, bool[] flags) overwrites each flag. Accepts(flags) returns bool. Collect(text, int line, flags, nullable hit list, CancellationToken token) returns a long. Pass null for the list during scanning. |
-| `TextSearch`, static | Constants HitLimit = 50,000 and PreviewBytes = 8,388,608. File(path, Expression expr, bool sameLine, ManualResetEventSlim gate, CancellationToken token) returns Scan. Load(path, nullable Expression expr, bool sameLine, CancellationToken token) returns Preview. |
-| `SearchRun`, sealed and disposable | Constructor takes Query query and int workers. Expose Query, nullable Expression Content, bool SameLine, Paused and Cancelled. Read-only int Checked, Scanned, Binary, CloudSkipped, Excluded, Errors, Links, Found. Issues returns a string-array snapshot. Pause(), Resume(), Cancel(), Dispose(). |
+| `Expression` matching | Accept ReadOnlySpan<char> for text. IsMatch(text) returns bool. Check(text, bool[] flags) overwrites each flag. Accepts(flags) returns bool. Collect(text, int line, flags, nullable hit list, CancellationToken token) returns a long and overwrites the flags in the same pass. Pass null for the list during scanning. |
+| `TextSearch`, static | Constants HitLimit = 50,000 and PreviewBytes = 8,388,608. File(path, Expression expr, bool sameLine, ManualResetEventSlim gate, CancellationToken token) returns an exact Scan. Use an internal overload for worker-owned buffers and firstOnly. Load(path, nullable Expression expr, bool sameLine, CancellationToken token) returns Preview. |
+| `SearchRun`, sealed and disposable | Constructor takes Query query and int workers. Expose Query, nullable Expression Content, bool SameLine, FirstOnly, Paused and Cancelled. Read-only int Checked, Scanned, Binary, CloudSkipped, Excluded, Errors, Links, Found. Issues returns a string-array snapshot. Pause(), Resume(), Cancel(), Dispose(). |
 | `SearchRun.ExecuteAsync` | Returns Task. Single argument is a callback accepting Result and CancellationToken and returning ValueTask. Multiple workers may call it concurrently. Await every call. |
 | `Preferences` | Six public read/write properties in section 7. Static Load(file) returns Preferences. Save(file) and Remember(Query item) return void. EditorCommand(file, int line, int column) returns ProcessStartInfo without starting it. |
 | `MainWindow` | Public default constructor and public overload taking string settingsFile. The overload must use only the supplied path for preferences. It is essential for the UI test. |
@@ -116,13 +120,15 @@ Use the following identifiers and member order so the tests and persisted data a
 
 - A null, empty or whitespace-only **filename** criterion disables name filtering. Empty **content** disables content matching. Spaces alone in Plain text content are significant. Do not trim the two expressions globally.
 - Construct a separate expression per enabled field once per run. Only the current case switch applies. Match the filename against the **leaf name including extension**. Match content against lines without their delimiters. Plain text and Boolean terms are ordinal substring comparisons, with ordinal ignore-case when insensitive.
-- Regex, Whole word, wildcard masks and folder exclusions use .NET Regex with CultureInvariant, plus IgnoreCase when insensitive. Give each regex a **500 ms match timeout**. Use the user's regex as supplied. Do not inject multiline, singleline or whole-string anchors into ordinary regex mode. Invalid patterns surface as RegexParseException at construction.
+- Regex, Whole word, fallback wildcard masks and folder exclusions use .NET Regex with CultureInvariant, plus IgnoreCase when insensitive. Give each regex a **500 ms match timeout**. Use the user's regex as supplied. Do not inject multiline, singleline or whole-string anchors into ordinary regex mode. Invalid patterns surface as RegexParseException at construction.
 - Whole word treats the entire value as a single literal. Surround the regex-escaped value with `(?<!\w)` and `(?!\w)`. Underscores belong to words. Literal `a.b` must not match `aab`.
 - The list splitter used for masks, roots and excluded folders splits on semicolon, CR or LF, trims entries and discards empty entries. Quotes cannot protect embedded separators. It does not apply to ordinary text or regex fields.
 
 ### Wildcards
 
 Escape all regex metacharacters, then translate escaped `*` to `.*` and escaped `?` to `.`. Anchor every filename pattern between `\A` and `\z`. One mask starting with `!` or case-insensitive `NOT:` is an exclusion. Remove only that prefix. Every exclusion needs its own prefix. A matching exclusion wins over every inclusion. Otherwise accept any positive match, or accept all if there are no positive masks. `*` includes extensionless files. `*.*` requires a dot.
+
+For simple masks trim outer stars once. If the remainder is ASCII with no internal `*` or `?`, use span equality for literals, suffix comparison for `*.cs`, prefix for `Test*`, and substring for `*Service*`. An all-star mask accepts every valid leaf name. Use ordinal or ordinal ignore-case as appropriate. Retain the anchored regex fallback for complex masks, non-ASCII literals, insensitive matching against non-ASCII names and inputs with LF. Reuse a dedicated producer flag array for compound filename expressions.
 
 Example for `*.cs;*.xaml;!*.g.cs;!*.Designer.cs`: include `Window.xaml` and `App.cs`, reject `App.g.cs`, `View.Designer.cs` and `App.cs.bak`. For `!*.tmp;*.log` only non-excluded LOG files pass.
 
@@ -192,14 +198,16 @@ Include a public `FileAvailability` enum (Local, OnlineOnly, Link) and static `F
 
 Open existing files read-only with FileShare.ReadWrite and FileShare.Delete combined, sequential access, FileStream buffer size 1. Use a StreamReader with UTF-8 fallback, BOM detection enabled and a 4,096-byte buffer. Support UTF-8 with or without BOM and BOM-marked UTF-16 and UTF-32. There is no extension allowlist or legacy encoding retry.
 
-Use the same logical scanner for search and preview. The normal search keeps counts only. The preview optionally collects positions. Allocate mutable flag arrays, counters, line fragments and buffers separately for each file. The expression may be shared by workers.
+Use the same scanner for search and preview. Each worker doing content search owns one 8,192-character block and two Boolean arrays sized to the expression. Clear file flags before each file and overwrite line flags on each line. Keep split lines in a growable character buffer, reset it between lines and files, and discard capacities over 65,536 characters before the next file. Each preview gets independent buffers. Never share mutable state between workers.
+
+**First match.** Enable FirstOnly only for nonempty content, StopAfterFirstMatch checked and Plain text, Whole word or Regex. For each decoded block apply the binary check first. On the first accepted line, including an unterminated final line, close the stream and return success with count 1 immediately. A binary marker or read error in a later block may go undetected. Keep the full scan for Boolean expressions, exact counts and every preview. All availability checks still run.
 
 ```text
-scan(reader, optional matcher, sameLine, optional hit list, optional pause gate, cancellation):
+scan(reader, optional matcher, sameLine, optional hit list, optional pause gate, cancellation, buffers, firstOnly):
     initialize line number and 64-bit occurrence count to zero
     initialize line flags and file flags to false for every term
     initialize acceptedAnyLine and previousBlockEndedInCR to false
-    rent a character buffer, request at most 8,192 characters per read
+    use the worker or preview buffer for reads of up to 8,192 characters
     for each nonempty decoded block:
         check cancellation and wait on the gate if supplied
         if any decoded character is U+0000 through U+0008 inclusive or U+FFFD:
@@ -210,25 +218,27 @@ scan(reader, optional matcher, sameLine, optional hit list, optional pause gate,
         split on CRLF, lone CR or lone LF, retaining any unfinished line
         for each terminated line, including empty lines: process it exactly once
     process any unfinished final line, without inventing a line after a trailing delimiter
-    always return the rented buffer, including on error or cancellation
+    release the reader and stream even on early return, error or cancellation
     accept when no matcher, otherwise use acceptedAnyLine for Same line
         or evaluate the accumulated file flags for Whole file
     return acceptance, count and binary=false
 
 process(line):
     check cancellation and wait on the gate if supplied
-    increment the line number and overwrite every line flag
+    increment the line number. Use a span over the block for complete lines and a span over scratch for split lines
+    if firstOnly: return success for this file on a match, otherwise move to the next line
+    save the previous hit list length and zero the provisional line count
+    for each positive term: enumerate once, checking cancellation, counting and optionally collecting capped positions
+    set positive flags from those counts and negative-only flags from presence checks
     if Same line:
-        if expression fails here: return from this line only
+        if expression fails here: undo any hits added for this line and discard its count and return from this line
         set acceptedAnyLine
     otherwise accumulate each line flag into the corresponding file flag using OR
-    for each positive term present on this line:
-        enumerate all its occurrences and check cancellation on each occurrence
-        count every occurrence, retaining positions only when requested and under the cap
+    add the provisional count to the file count
 ```
 
 - Limit one physical line to **16,777,216 decoded characters**, including any fragment accumulated from earlier blocks. Check before appending each segment. Exceeding it throws IOException with `A text line exceeded the 16 million character limit.` Record the error and skip that file. A line exactly at the limit is allowed.
-- Search literals by successive index lookups advancing by the matched term length. For regex terms enumerate .NET matches, including zero-length matches, using the engine’s advancement rules. Each positive term counts independently. `aa` in `aaaa` counts twice. Different terms may overlap. Never stop after the first match or after the navigation limit.
+- Search literals by successive index lookups advancing by the matched term length. For regex terms enumerate .NET matches, including zero-length matches, using the engine’s advancement rules. Each positive term counts independently. `aa` in `aaaa` counts twice. Different terms may overlap. In exact mode keep counting beyond the navigation limit.
 - Supply Hit(line number, match offset plus one, length) for every recorded occurrence. For a tab, count one character in the column calculation. A decoded U+FFFD triggers binary rejection even when it is an intentional replacement character. A filename-only search never opens the file during discovery.
 
 ### Preview outcomes
@@ -270,11 +280,11 @@ one traversal task
 
 **Producer.** Run on the thread pool. Initialize a LIFO stack from the reversed root list and an ordinal-ignore-case visited set. Pop a path, wait on the initially open pause gate with the cancellation token, skip repeats and mark it visited. For an explicit file run the name check immediately. If a path disappeared after validation, record `Folder unavailable.` For a directory, check its Windows reparse tag before enumeration, including explicitly entered directories. Count a Link and skip it. For ordinary or recognized cloud folders, test exclusions. Count an excluded directory once and prune its descendants.
 
-Enumerate immediate files and directories with DirectoryInfo.EnumerateFileSystemInfos. Check the gate between entries. Consider all files, including hidden and system files. For directories, recurse only if enabled. If recursing, push each directory. Apply the directory policy when popping it. Explicit files still use the same protected content and preview paths. An excluded parent prunes that traversal, but an explicitly supplied descendant is evaluated as its own root. The visited set tracks popped paths. It prevents repeated directory walks, but an explicitly supplied file also found under a supplied directory can appear twice. Preserve this edge case.
+Use FileSystemEnumerable with FileSystemEntry and nonrecursive EnumerationOptions, AttributesToSkip zero and IgnoreInaccessible false. In the inclusion predicate test the leaf span before creating a full path. Only materialize accepted paths, recursive directories or paths for error reports. Report filename regex timeouts per file and continue. Check the gate between entries. Consider all files, including hidden and system files. For directories, recurse only if enabled. If recursing, push each directory. Apply the directory policy when popping it. Explicit files still use the same protected content and preview paths. An excluded parent prunes that traversal, but an explicitly supplied descendant is evaluated as its own root. The visited set tracks popped paths. It prevents repeated directory walks, but an explicitly supplied file also found under a supplied directory can appear twice. Preserve this edge case.
 
 For a file increment Checked, test the leaf name if a name matcher exists, then await a token-aware write if accepted. Always complete the path writer in a finally step. Do not require a fully enumerated tree before searching content.
 
-**Workers.** Start exactly N thread-pool consumers and one producer. Each consumer asynchronously reads paths with the run token, waits on the gate, performs the optional guarded scan, counts OnlineOnly and Link skips separately before incrementing Scanned, skips rejected scans, waits on the gate again, and awaits the output callback. A filename-only result has null Hits. A qualifying content result has a 64-bit count, possibly zero. Increment Found only after emission succeeds. Row arrival order can differ between runs.
+**Workers.** Start exactly N thread-pool consumers and one producer. Each consumer asynchronously reads paths with the run token, waits on the gate, performs the optional guarded scan, counts OnlineOnly and Link skips separately before incrementing Scanned, skips rejected scans, waits on the gate again, and awaits the output callback. A filename-only result has null Hits. A first-match result stores Hits 1 and FirstOnly true. Other qualifying content results store the exact 64-bit count, possibly zero. Increment Found only after emission succeeds. Row arrival order can differ between runs.
 
 **State and failures.** One cancellation source and an initially signaled ManualResetEventSlim per run. Pause resets the gate. Resume sets it. Cancel cancels the token, including waits while paused, reads, writes and blocked output callbacks. Do not block the dispatcher awaiting a worker. Ignore OperationCanceledException only for cancellation of this run. On an unexpected failure cancel siblings and propagate the failure. Await all tasks before disposing run resources. Keep completed run metadata available for Details and previews until replaced or closed.
 
@@ -291,7 +301,7 @@ For a file increment Checked, test the leaf name if a name matcher exists, then 
 
 Use interlocked increments and volatile reads or equivalent. Store issue strings in a concurrent queue as `path — exception message`. Handle IOException, UnauthorizedAccessException, RegexMatchTimeoutException and System.Security.SecurityException at the affected entry, directory or file. Continue elsewhere. A directory enumeration failure can terminate that directory's enumeration. Never report a cancellation as a file error.
 
-**Diagnostic fixture.** Under one temporary root create `a.cs` containing `exception exception`, `b.cs` containing `other`, `c.txt` containing `exception`, `bad.cs` containing a NUL, and `obj\skip.cs` containing `exception`. Use `*.cs`, Plain text `exception`, recursive on and `obj` excluded. Expect Checked 4, Scanned 3, Binary 1, Excluded 1, Links 0, Errors 0, Found 1 and a single row `a.cs` with 2 hits. Clear content and rerun. Expect Checked 4, Scanned 0, Binary 0, Excluded 1 and 3 rows with blank Hits.
+**Diagnostic fixture.** Under one temporary root create `a.cs` containing `exception exception`, `b.cs` containing `other`, `c.txt` containing `exception`, `bad.cs` containing a NUL, and `obj\skip.cs` containing `exception`. Use `*.cs`, Plain text `exception`, recursive on and `obj` excluded. Expect Checked 4, Scanned 3, Binary 1, Excluded 1, Links 0, Errors 0, Found 1 and a single row `a.cs` showing `1+`. Clear Stop after first match and rerun to see 2 hits. Clear content and rerun. Expect Checked 4, Scanned 0, Binary 0, Excluded 1 and 3 rows with blank Hits.
 
 ## 7. Settings and editor
 
@@ -315,7 +325,8 @@ Use `%LOCALAPPDATA%\TextSearchV3\settings.json` for the normal constructor. No w
       "NameCase": false,
       "ContentCase": false,
       "Recursive": true,
-      "SameLine": false
+      "SameLine": false,
+      "StopAfterFirstMatch": true
     }
   ],
   "Favorites": {
@@ -329,7 +340,8 @@ Use `%LOCALAPPDATA%\TextSearchV3\settings.json` for the normal constructor. No w
       "NameCase": false,
       "ContentCase": false,
       "Recursive": true,
-      "SameLine": true
+      "SameLine": true,
+      "StopAfterFirstMatch": false
     }
   },
   "Filters": {
@@ -340,7 +352,8 @@ Use `%LOCALAPPDATA%\TextSearchV3\settings.json` for the normal constructor. No w
 
 - Defaults are 2 workers, editor discovery below, the VS Code argument template, an empty List of Query for History, an empty SortedDictionary from string to Query for Favorites and an empty SortedDictionary from string to string for Filters. Use the ordinary sorted dictionary comparer. No canned data, saved results or cached content.
 - Missing file gives defaults. Invalid JSON propagates from the loader. Reject null deserialized preferences, worker count outside 1–64 or null Editor, Arguments, History, Favorites or Filters with InvalidDataException, `Invalid settings.` At startup catch load errors, use defaults and set the status to `Settings could not be loaded. ` followed by the exception message. Do not erase the bad file just by opening the window.
-- Remember a query immediately after valid construction, even if subsequently cancelled. Remove every equal record, insert it first and retain the newest 20 distinct queries. Equality includes all ten raw fields. No date or time is part of the record. Restore only the newest criteria on startup. Do not auto-run.
+- Apply the same invalid-settings handling to each nested entry before binding the UI. Reject null filter values, null history or favorite queries, null Roots, Names, Content or Exclusions strings, NameMode outside 0–4 and ContentMode outside 1–4. Absent optional fields use the Query defaults. Do not validate the current existence of saved paths or compile saved expressions until a search is requested.
+- Remember a query immediately after valid construction, even if subsequently cancelled. Remove every equal record, insert it first and retain the newest 20 distinct queries. Equality includes all eleven raw fields. Restore missing StopAfterFirstMatch as true for older queries in both history and favorites. No date or time is part of the record. Restore only the newest criteria on startup. Do not auto-run.
 - On each save create the parent if needed, write a UTF-8 file alongside the target whose name is the full target name plus a dot, a fresh 32-hex-digit GUID and `.tmp`. Replace the destination by moving the temporary file with overwrite. In finally remove only a leftover temporary file from this save. Display `Could not save settings. ` plus the error on failure. Preserve in-memory choices and allow the search to continue.
 
 ### External editor and file operations
@@ -359,15 +372,15 @@ Use standard resizable Windows chrome and native WPF controls. Measurements are 
 ┌──────────────────────────────────────────────────────────────────────────────────────────┐
 │ [⌕] TextSearchV3                              History    Favorites    Settings    Help   │
 ├──────────────────────────────────────────────────────────────────────────────────────────┤
-│ File name        [ *.cs                   ] [ Wildcards ▾ ] □ Match case      [ Search ] │
+│ File name       [ *.cs            ] [Wildcards ▾] □ Match case [Reset criteria] [Search] │
 │ Containing text  [ exception              ] [ Plain text▾ ] □ Match case      [ Pause  ] │
 │ Look in          [ C:\Example             ] [Browse folders…] ☑ Include subfolders [Stop] │
-│ Exclude folders  [                        ] [Saved filters ▾] Reset criteria   2 workers │
+│ Exclude folders [                 ] [Saved filters ▾] ☑ Stop after first match  2 workers │
 ├────────────────────────────────────────┬─┬───────────────────────────────────────────────┤
 │ Results   1                 Copy path  │ │ MessageWindow.cs   1 / 2  ↑ ↓ Open in editor ↗│
 ├───────────────┬────────────────┬───────┤ │  1 using System;                              │
 │ Name          │ Location       │ Hits  │ │  2                                            │
-│ MessageWindow…│ C:\Example     │ 2     │ │  3 public class MessageWindow                 │
+│ MessageWindow…│ C:\Example     │ 1+    │ │  3 public class MessageWindow                 │
 │                                        │ │  …                                            │
 │                                        │ │  7     throw new InvalidOperationException(); │
 │                                        │ │  …                                            │
@@ -391,14 +404,16 @@ Criteria border padding 18,10,18,11. Outer grid has flexible left column and 145
 
 | Row label | Flexible edit box | Column 3 | Column 4 | Column 5 |
 | --- | --- | --- | --- | --- |
-| File name | `Names` | `NameMode` ComboBox | `NameCase` Match case | empty |
+| File name | `Names` | `NameMode` ComboBox | `NameCase` Match case | Reset criteria |
 | Containing text | `ContentTerm` | `ContentMode` ComboBox | `ContentCase` Match case | `Scope` ComboBox |
 | Look in | `Roots` | Browse folders… | `Recursive` Include subfolders, span two | continued |
-| Exclude folders | `Exclusions` | Saved filters ▾ | Reset criteria, span two | continued |
+| Exclude folders | `Exclusions` | Saved filters ▾ | `FirstMatch` Stop after first match, span two | continued |
 
-Column 3 has left margin 8. Checkboxes have left margin 11. Reset criteria is a left-aligned flat Accent button with left margin 4. Use the mode labels and indices from section 3. Scope items are `Whole file` then `Same line`. Collapse the entire control except when ContentMode index is 3. Guard against initialization events before Scope exists. Preserve the hidden scope selection when modes change. Apply and read all ten fields, adding 1 to the content index on read and subtracting 1 on load.
+Column 3 has left margin 8. Checkboxes have left margin 11. Reset criteria is a left-aligned flat Accent button with left margin 4. Use the mode labels and indices from section 3. Scope items are `Whole file` then `Same line`. Collapse the entire control except when ContentMode index is 3. Guard against initialization events before Scope exists. Preserve the hidden scope selection when modes change. Apply and read all eleven fields, adding 1 to the content index on read and subtracting 1 on load. FirstMatch defaults to checked. Disable it for Boolean content without changing its saved state. Guard against early initialization. Tooltip `Show 1+ per matching file. Later binary data may go undetected. Boolean searches and previews always scan fully.`
 
 Field tooltips in row order are `Example: *.cs;*.xaml;!*.g.cs`, `Leave blank for a filename-only search`, `Separate folders with semicolons` and `Folder names or paths, separated by semicolons. Example: .git;bin;obj;build*`. Scope tooltip is `Boolean scope`.
+
+Use local WPF tab navigation on the Criteria grid. Assign TabIndex 0–13 in column order, top to bottom within each column. The sequence is Names → ContentTerm → Roots → Exclusions → NameMode → ContentMode → Browse folders… → Saved filters → NameCase → ContentCase → Recursive → FirstMatch → Reset criteria → Scope. Skip disabled or collapsed controls. Tab leaves the grid for Search, and Shift+Tab follows the reverse order. Preserve the startup focus rule in section 9 and normal navigation outside the grid.
 
 In the right column, stack controls vertically with outer margin 16,3,0,0. First `Start` is a Primary button labeled Search, magnifier U+E721, height 35, tooltip `Start search (Enter or F5)`. Then `Pause`, `Stop` and `WorkerInfo` each separated by 6 units. Stop tooltip `Cancel search (Esc)`. WorkerInfo is centered, size 12 Dim with singular `1 worker` or plural `2 workers` etc.
 
@@ -412,7 +427,7 @@ Use column widths 46-star, 5, 54-star with minimum pane widths 320 and 460. The 
 | --- | --- | --- |
 | Name | Name | 2-star, minimum 90, character ellipsis, full Path tooltip |
 | Location | Folder | 3-star, minimum 95, character ellipsis, full Path tooltip |
-| Hits | Hits | 68, integer format N0, null is blank |
+| Hits | HitsDisplay | 68, sort numerically by Hits, null is blank |
 
 Use read-only, single full-row selection, column headers only, manual columns, row virtualization, no add-row, no grid lines or outer border. Allow normal WPF column sorting. White background with alternating `#F7F9FC`, row height 29. Header cells white, Dim semibold, padding 10,6, one-unit bottom and right borders. Body cells vertically centered with padding 10,0, no border, foreground `#23384F`. Selected cells `#D8EAFF` with foreground `#074698`. Context menu order is Open in external editor, Show in Explorer, Copy full path.
 
@@ -478,7 +493,7 @@ Completed   •   4 checked   •   3 read   •   0 cloud skipped   •   1 bin
 Build history, favorites and filter menus on demand, placed below the invoking button. Render dynamic labels in a TextBlock with maximum width 620, character ellipsis and full tooltip. Preserve literal underscores. Retain all menu items in dictionary order or history order as appropriate.
 
 - **History** lists newest first using `{Names}   {Content}   —   {Roots}`. Applying a query is disabled while searching. Show a separator if nonempty, then Clear history enabled only when nonempty. Clear the list and save immediately. Current fields and results stay as they are.
-- **Favorites** starts with `Save current favorite…`, saving all ten criteria. **Saved filters** starts with `Save current filter…`, saving only the raw Exclusions field. Disable these save actions while active and disable saving a blank filter. A favorite can be saved without search validation. If entries exist, follow with a separator, individual apply items, a separator and a `Remove…` submenu with one action per key. Applying a filter replaces the exclusion field. Show the stored value as tooltip. Removal saves immediately. Do not disable the entire toolbar during a run.
+- **Favorites** starts with `Save current favorite…`, saving all eleven criteria. **Saved filters** starts with `Save current filter…`, saving only the raw Exclusions field. Disable these save actions while active and disable saving a blank filter. A favorite can be saved without search validation. If entries exist, follow with a separator, individual apply items, a separator and a `Remove…` submenu with one action per key. Applying a filter replaces the exclusion field. Show the stored value as tooltip. Removal saves immediately. Do not disable the entire toolbar during a run.
 - **Save favorite / Save filter** uses an owned 400-wide dialog, Name label and initially focused 80-character input. Trim the key. Reject blank with `Enter a name.` If the key exists, show Yes/No prompt `Replace “{key}”?` titled Confirm. No leaves the dialog open. Yes replaces the entry and saves.
 
 **Dialog style.** White, owner centered, no taskbar entry, fixed width, size height to content, no resizing, main foreground, font size 13. Stack content with margin 20,12,20,18. Semibold wrapping labels have margin 0,9,0,6. Right-align the button row with top margin 16. Cancel is the cancel action. Save is Primary, default, minimum width 80, left margin 8. Keep the dialog open on validation errors with a message titled like the dialog.
@@ -501,7 +516,7 @@ Other editors     "{file}"
 
 **Search details** and **Search help** use 680-wide information dialogs. Show a wrapping, selectable, read-only borderless TextBox with automatic vertical scroll, maximum height the smaller of 550 and 65% of work area height. Right-align a Close cancel button at least 84 wide.
 
-Details takes a snapshot of Status followed by Look in, File name with NameMode enum in parentheses, Containing text with ContentMode enum in parentheses and Exclude folders from the captured run. Then show `Cloud files skipped during content search: {CloudSkipped}` using N0 formatting. Follow with `Online-only files can match by name. Content search, preview and editor launch require local data. Listing synced folders can retrieve names and metadata. Junctions and symbolic links are skipped. Binary or unsupported content is skipped only when searching text.` Finish with `Errors (first 100)` and one detail per line, or `None`. The counter can exceed 100.
+Details takes a snapshot of Status followed by Look in, File name with NameMode enum in parentheses, Containing text with ContentMode enum in parentheses and Exclude folders from the captured run. Then show `Cloud files skipped during content search: {CloudSkipped}` using N0 formatting. Follow with `Online-only files can match by name. Content search, preview and editor launch require local data. Listing synced folders can retrieve names and metadata. Junctions and symbolic links are skipped. Binary or unsupported content is skipped only when searching text.` For FirstOnly replace the final binary sentence with `First match per file (1+). Later binary data may go undetected.` Finish with `Errors (first 100)` and one detail per line, or `None`. The counter can exceed 100.
 
 Use the following visible help copy, retaining line breaks between groups.
 
@@ -512,12 +527,14 @@ Wildcards match the full name. * matches any sequence and ? matches one characte
 
 CONTAINING TEXT
 Leave blank for filename-only searches. Plain text matches substrings, Whole word uses word boundaries, and .NET regex runs on each line.
+Stop after first match shows 1+ per file and can miss later binary data. Uncheck for exact counts. Boolean searches and previews always scan fully.
 Boolean example    ("invalid operation" OR exception) AND NOT debug
 Operators are uppercase. Adjacent terms imply AND. Whole file permits terms on different lines. Same line requires the complete expression on a line. Negative-only matches may have zero hits.
 
 LOCATIONS AND EXCLUSIONS
 Separate search roots and excluded folder patterns with semicolons.
 .git;bin;obj;build*    Skip matching folders at any level, case-insensitively.
+*onedrive*;*one drive*;*one - drive*    Skip folder paths containing these names.
 Saved filters store the exclusion field. Favorites store all criteria.
 
 CLOUD FILES
@@ -533,9 +550,19 @@ Double-click a result to open it. Right-click for file actions.
 
 ## 11. Executable acceptance tests
 
-Recreate the baseline as **38 NUnit cases in 21 test methods**. The four parameterized methods yield 21 cases. Sixteen other SearchTests methods and one WindowTests method yield 17 more. Extra tests are welcome if reported separately. All fixture files are synthetic. Do not rely on a real repository, installed editor, user settings, clipboard contents or screen coordinates.
+Recreate **116 NUnit cases in 62 test methods**. Use one sealed partial SearchTests fixture split across four files and one WindowTests fixture. Count each parameter row as a case. Keep extra tests separate when reporting totals. All fixture files are synthetic. Never use a real repository, live sync account, installed editor, user settings, clipboard contents or screen coordinates as test inputs.
 
-Use `SearchTests.cs` for the first 37 cases. Each case creates a fresh temporary directory with prefix `TextSearchV3Tests-`. Write UTF-8 without BOM unless specified, creating parents. Release handles and delete only the fixture's own temporary folder in teardown. The shared search helper uses two workers, a thread-safe result bag, awaits completion, asserts zero errors unless explicitly testing one, and sorts by Name for comparison. The UI itself does not presort.
+| Test file | Methods | Cases |
+| --- | ---: | ---: |
+| SearchTests.cs | 26 | 45 |
+| BoundaryTests.cs | 15 | 39 |
+| TraversalTests.cs | 12 | 14 |
+| DifferentialTests.cs | 1 | 6 |
+| WindowTests.cs | 8 | 12 |
+
+Apply one setup and teardown per non-window case across all four partial files. Resolve every fixture path to a normalized absolute Windows path under its unique temporary root. Use a worker parameter defaulting to two and an expected error count defaulting to zero in the shared search helper. Bound waits to detect hangs, cancel stalled runs and await cleanup. Timeouts here are deadlock guards. Do not assert a minimum search speed.
+
+Use `SearchTests.cs` for the first 45 cases. Each case creates a fresh temporary directory with prefix `TextSearchV3Tests-`. Write UTF-8 without BOM unless specified, creating parents. Release handles and delete only the fixture's own temporary folder in teardown. The shared search helper uses two workers, a thread-safe result bag, awaits completion, asserts zero errors unless explicitly testing one, and sorts by Name for comparison. The UI itself does not presort.
 
 In this section `\n`, `\r` and `\0` in **file contents** mean actual LF, CR and NUL. In regex patterns preserve backslashes. Hit triples use (line, column, length).
 
@@ -569,7 +596,7 @@ Use one NUnit TestCase per table row. Call Expression.IsMatch with case sensitiv
 
 ### Search scenarios
 
-**ScreenshotWorkflow.** Create these four files, then search the fixture root with `*.cs` and `exception`.
+**ScreenshotWorkflow.** Set StopAfterFirstMatch to false. Create these four files, then search the fixture root with `*.cs` and `exception`.
 
 | Relative path | Exact content |
 | --- | --- |
@@ -579,6 +606,18 @@ Use one NUnit TestCase per table row. Call Expression.IsMatch with case sensitiv
 | `Old.cs.bak` | `exception` |
 
 Expect precisely Main.cs with 3 hits and sub\Test.cs with 1. Build expected absolute paths by combining each segment separately on Windows. Independently change one setting at a time from the original query. Whole word content totals 3, case-sensitive plain text totals 2, recursion off yields 1 file. Preview Main.cs with the original plain-text expression. Expect exactly (1,27,9), (2,4,9), (2,18,9).
+
+**FirstMatchAndFullPreview (3 cases).** Write a.cs with `target TARGET\ntarget`, b.cs with `no matches`, c.cs with `TARGET`. Use `*.cs`, case-insensitive. Test Plain text and Whole word with `target`, then Regex with `tar\wet`. Default row displays are `1+` and `1+`. With the checkbox cleared expect 3 and 1. Preview a.cs must always navigate three hits.
+
+**StopsBeforeLaterBinaryBlock.** Write `match\n`, 16,384 lowercase a characters, then a NUL. Search for match. Expect `1+` with the default and no result in exact mode. Preview has no hits. Filename-only displays blank Hits.
+
+**WorkerStateIsIsolatedBetweenFiles.** Pass three explicit file roots, in order, to one worker. Contents are `alpha\nalpha\nbeta`, `beta`, and `alpha beta\nforbidden`. Whole-file Boolean `alpha AND beta NOT forbidden` returns only the first with exactly 3 hits, no errors. Preview it with Same line and `alpha AND beta` and expect no hits.
+
+**FolderSubstringAndExactExclusions.** Put src/file.cs beneath each of OneDrive - Company, my ONE DRIVE, One - Drive, bin and binary. Exclude `bin;*onedrive*;*one drive*;*one - drive*`. Only binary survives. A search rooted at OneDrive - Company’s src subfolder also returns nothing.
+
+**SimpleMasksMatchRegexSemantics.** Compare simple and fallback filename matching with anchored wildcard regexes in both case modes. Cover all-star, prefix, suffix, contains, literal, internal star, question marks, accented characters, Kelvin sign and LF.
+
+**FirstMatchPreferencesAndLegacyQueries.** Deserialize a history item and a favorite missing StopAfterFirstMatch. Both default to true. Save and reload a distinct unchecked version in both lists. History keeps both values, newest first.
 
 **RootsNamesAndSubtrees.** Put `x` in each of `a\abc.cs`, `a\foo.g.cs`, `a\obj\src\foo.cs`, `b\hello.xml`, `b\binary\X.xml`, `b\special\A.CS`. Search absolute roots for a, b and a\obj, joined with semicolons. Use `*.cs;*.xml;!*.g.cs`, no content, and `obj;bin*;b\special` exclusions. Expect abc.cs and hello.xml only. With roots changed to the fixture root and its a child and exclusions cleared, expect 5. With original roots, no exclusions and name case enabled, expect 4.
 
@@ -592,9 +631,9 @@ Expect precisely Main.cs with 3 hits and sub\Test.cs with 1. Build expected abso
 
 **LimitsWorkersAndHandlesBackpressure.** Create 540 numbered text files containing `x`. Search content `x` with two workers. In the callback increment a shared in-flight counter under a lock, update the peak, yield asynchronously and decrement under the lock. Require completion within 15 seconds, peak between 1 and 2 inclusive, Found 540. This crosses the path queue capacity.
 
-**LineBoundariesAndLongLinesMatchThePreview.** Build lines.cs from 8,191 lowercase a characters, then `\r\nhere\n`, then 24,576 lowercase a characters, then `here\rhere`. Search `here`. Require a count of 3 and preview triples (2,1,4), (3,24577,4), (4,1,4). This puts CR at the end of the first decoded block.
+**LineBoundariesAndLongLinesMatchThePreview.** Build lines.cs from 8,191 lowercase a characters, then `\r\nhere\n`, then 24,576 lowercase a characters, then `here\rhere`. Search `here` in exact mode (checkbox off). Require a count of 3 and preview triples (2,1,4), (3,24577,4), (4,1,4). This puts CR at the end of the first decoded block.
 
-**CountAllMatchesWhenNavigationIsLimited.** Write 50,003 lowercase a characters to many.txt. Search `a`. The row reports 50,003 hits. Preview has 50,000 positions and a nonempty notice.
+**CountAllMatchesWhenNavigationIsLimited.** Write 50,003 lowercase a characters to many.txt. Search `a` in exact mode (checkbox off). The row reports 50,003 hits. Preview has 50,000 positions and a nonempty notice.
 
 **LockedFileIsReportedAndSearchContinues.** Both locked.txt and available.txt contain `target`. Hold locked.txt open with read/write access and FileShare.None during a two-worker content search for `target`. Require Errors 1, one issue containing `locked.txt` and Found 1.
 
@@ -610,11 +649,84 @@ Expect precisely Main.cs with 3 hits and sub\Test.cs with 1. Build expected abso
 
 **ExplicitFileAndChangedAvailability.** Search an explicit single.cs containing needle. Verify a local hit. Set Offline on this synthetic file, then require preview and fresh path inspection to report OnlineOnly. Content search with one worker skips one, reads and finds zero, with no errors. Changing the name mask to `*.xml` yields no results. Restore normal attributes in finally, then check that preview again finds one hit and inspection returns Local.
 
+### BoundaryTests.cs — 39 cases
+
+Use the existing shared search helper. “Exact” clears StopAfterFirstMatch. Unqualified content searches use the default checked state. When comparing results from multiple files use complete normalized paths and disregard arrival order. Use explicit file roots in order and one worker whenever the next file must reuse the previous file's buffers.
+
+| Test and cases | Fixture and required outcome |
+| --- | --- |
+| LiteralBoundaries (5) | Use triples of prefix length, term length and suffix length. Test (0,9,20), (19,9,0), (8183,9,0), (8187,9,20), (8191,8194,3). Prefix with lowercase a characters and suffix with z. The nine-character term is `exception`. The long term is b followed by 8,192 x characters then c. No final newline. Require one file with 1+ in fast mode, exactly one in exact mode, and exactly one preview hit at line 1, column prefix length plus one, spanning the term. |
+| EmptyFileHasNoPhysicalLine (1) | An empty file fails literal x and regex `^$`. Whole-file Boolean NOT x qualifies with zero hits. |
+| PhysicalLineLimit (2) | Write 16,777,216 and 16,777,217 characters in separate cases, using x characters and ending the line with `end`, then LF. Follow with a small file containing `end`. Exact search for end accepts both in the first case. In the second expect one error and only the small result. |
+| WorkerDropsPartialLineAfterEarlyExitOrError (2) | Start with 8,194 lowercase a characters. Append b and LF for an early match with regex `ab`. A second file containing b alone must fail. In the other case append an exclamation mark instead. Combine `^(a+)+$` and `^b$` with regex alternation. Expect a timeout on the first file and a hit on the second. |
+| WorkerRecoversFromReadFailure (1) | Search for prefixsuffix in exact mode across files containing prefix, an exclusively locked file, suffix, then prefixsuffix. Expect exactly one error and only the last file. |
+| IndependentCaseSwitches (2) | Use lower.cs with target, mixed.cs with TARGET and upper.CS with target. For `*.cs` and target, name-only case sensitivity returns lower and mixed. Content-only case sensitivity returns lower and upper. |
+| MasksDuringDiscovery (4) | Put ok in app.cs, LICENSE, lib.DLL and run.exe. Search for ok. Both `*;!*.dll;!*.exe` and `!*.dll;NOT:*.exe` return only app.cs and LICENSE. Star returns all four. Star-dot-star omits only LICENSE. |
+| ExactPositions (4) | Require exactly two hits and check both line-1 preview positions. Regex `(?=a)` in aa gives columns 1 and 2 with length 0. Literal `a.b[0]+` repeated twice with a space gives 1 and 9 with length 7. Literal aa in aaaa gives 1 and 3 with length 2. Insensitive café in `😀CAFÉ café` gives 3 and 8 with length 4. |
+| RegexTimeoutIsReportedPerFile (1) | With one worker use `^(a+)+$` on 256 lowercase a characters plus an exclamation mark, followed by a file containing aaa. Require exactly one issue naming the first file and one result naming the second. Use the production regex timeout. |
+| FirstMatchAcrossLargeInputs (3) | Search needle after 24,576 x characters and LF, then in a separate case use 5,000 adjacent copies of needle. Require 1+ for each. A third file of 2,097,152 x characters alone has no match. |
+| LateBooleanVeto (1) | Whole-file `alpha AND NOT beta` rejects alpha followed by LF, 24,576 x characters, LF and beta. A file with two lines of alpha yields exactly 2. |
+| FirstAndExactReturnSameTextFiles (3) | Write cat cat, copycat, badger and CAT to separate files. Compare matching paths in fast and exact modes. Plain cat yields three files. Whole word cat and regex `\bcat\b` each yield two. Exact mode finds two hits in the first file. |
+| InvalidSavedEntriesAreRejected (6) | Load otherwise default JSON with each defect separately. Test a null history entry, a null favorite, a history item with NameMode 99, a history item with ContentMode 0, a favorite with null Content and a filter with null value. Expect InvalidDataException for each. |
+| InvalidWorkers (2) | For both 0 and 65 workers expect ArgumentException from SearchRun construction and InvalidDataException when reading preferences. |
+| PreviewSizeLimit (2) | Use ASCII a characters without BOM at exactly 8,388,608 bytes and one byte above. Preview without a matcher returns all characters and no notice at the limit. Above it expect empty text and the 8 MB notice. |
+
+### TraversalTests.cs — 14 cases
+
+Use bounded synchronization around observable states. A 20-second guard per synchronization step is sufficient for the reference fixtures. Release blocked operations even when an assertion fails. Real link creation and extended paths depend on host support. Attempt each on a disposable local filesystem. If the OS denies the fixture or lacks the feature, explicitly skip that case with the reason. Do not elevate or change device policy. Once the fixture exists, failures in search or preview are test failures. Always run the synthetic metadata checks independently.
+
+| Test and cases | Fixture and required outcome |
+| --- | --- |
+| WorkerCountsAgree (1) | In five directories distribute files numbered 1 to 100. File n has n lines containing find. Require every numeric count and identical sorted results from one and eight workers in exact mode. |
+| ThousandsOfSmallFilesWithRepeatedNames (1) | Search 30 directories with the same 100 leaf names in each. Eight workers must return exactly the 3,000 expected full paths, each once. |
+| CancelDuringLargeFileRead (1) | On a background thread scan four MiB of x followed by LF and end. Pass a closed pause gate directly to the file scanner. Wait until the thread blocks and verify the file is open using an exclusive-open probe. Cancel, require OperationCanceledException and join. An exclusive reopen must now succeed. |
+| PauseResumeCycles (1) | Use a single worker and 12 matching files. In each of the first five callbacks pause and signal a semaphore. The controller waits for each signal, checks the paused state and expected count, then resumes. Expect 12 results without errors. |
+| CancelWithFullPathQueue (1) | Use 540 files and one worker. Hold its first callback until cancellation. Wait until Checked reaches 514, meaning one active, 512 queued and the next write pending. Cancel and require completion with Cancelled true and Found zero. |
+| DeletedBetweenEnumerationAndRead (1) | Three explicit matching paths, one worker. During callback one wait for Checked 3 and delete file two. Expect results one and three, two reads, and one availability error naming path two. |
+| OfflineFileNeverOpened (2) | With StopAfterFirstMatch off and on, mark a temporary file Offline and hold FileShare.None. Expect 1 CloudSkipped, no emission, zero reads and zero errors. Restore attributes in finally. |
+| AvailabilityLookupFailureAbortsReadAndPreview (1) | Use a nonexistent path. Both direct file scan and preview must fail with an IOException containing `Cannot verify file availability`. This tests the metadata failure path without a live sync provider. |
+| DirectoryJunctionIsNotTraversed (2) | In a temporary root containing source.cs create child/back as a directory junction to its parent root. Test the ordinary root and the junction itself as a root. Require one link skipped and no errors in both cases. Find source.cs exactly once in the former and nothing in the latter. Remove the junction itself before cleanup. |
+| SymbolicFileLinkBlocked (1) | Make link.cs point to a local extensionless target. A filename-only search finds the link. A content search restricted to CS files reports one link, no reads, matches or errors. Preview must return Link. Remove the link itself in finally. |
+| HiddenAndSystemEntries (1) | Find both a hidden CS file and a system CS file inside a hidden child directory. |
+| LongWindowsPath (1) | Use two 128-character directory names and a CS filename. Confirm a path longer than 260 characters, then require matching search and preview. |
+
+### DifferentialTests.cs — 6 cases
+
+Use one parameterized CompareWithIndependentReader method. Derive expected results by reading the known fixture files separately with File.ReadAllLines. Never use application discovery, expression parsing, line splitting, matching or counting to generate expected results. The reference may use the public Hit data record. Only generate valid text. A late binary marker intentionally produces different behavior between fast and exact modes.
+
+| Seed | Mode | Match case |
+| ---: | --- | --- |
+| 173 | Plain text | Off |
+| 817 | Plain text | On |
+| 271 | Whole word | Off |
+| 613 | Whole word | On |
+| 359 | Regex | Off |
+| 941 | Regex | On |
+
+For each seed initialize one seeded System.Random. Use the following construction order to reproduce failures.
+
+1. Write 32 CS files numbered 0–31 distributed among directories d0, d1 and d2 by index modulo three. Cycle encodings by index through UTF-8 without BOM, UTF-8 with BOM, UTF-16 LE, UTF-16 BE and UTF-32 LE. File 0 contains 8,188 spaces then `exception\r\nexception`. File 1 has no decoded characters.
+2. For each remaining file draw a line count with Next(2,16). For each line, if Next(5) equals zero prepend Next(8180,8205) spaces, otherwise prepend Next(60) spaces. Draw a token count with Next(1,8). For each token choose uniformly in order from café, CAFÉ, 😀, カナ, _exception, exception, EXCEPTION, exceptional, a single space, and empty string. After each non-final line and also the final line of even-index files, choose a delimiter with Next(3) mapped to CR, LF, CRLF respectively. Add a nonmatching-extension decoy skip.txt containing exception.
+3. Plain text uses successive string IndexOf searches for exception with ordinal comparison matching the case setting. Advance by the term length. Whole word uses independent regex `\bexception\b` and Regex uses `exc[eE]ption|café`. Use invariant culture, the requested case setting and ordinary Regex.Matches. Collect one-based line and UTF-16 column plus match length. Compare full decoded text and every ordered preview hit for each file, including misses.
+4. Build the expected path-to-count dictionary from files with at least one reference hit. Run the CS wildcard query with one and eight workers, each with fast search on and off. Compare full path multisets, each numeric count (one for fast, reference count for exact) and FirstOnly. Include seed, file, worker count and mode in discrepancy messages as applicable.
+
+### Additional real-window checks — 11 cases
+
+Use one STA, SingleThreaded, NonParallelizable WindowTests fixture for these eleven cases and the original visual case below. Create and initialize App once with explicit shutdown. Each case gets a fresh temporary folder, isolated preferences, an independent window and its own dispatcher synchronization context. Close that window, restore the prior context and delete its fixture after each case. Shut down the application once after the whole fixture. Pump the dispatcher with bounded waits of up to 20 seconds. Do not click into a real external application.
+
+- **SearchTabOrder (2).** Show the window in Plain text and Boolean modes in separate cases. Start at Names. Use WPF MoveFocus with Next through Search and Previous back to Names, checking actual keyboard focus after every step against section 8. Skip Scope in Plain text and FirstMatch in Boolean.
+- **ResetRestoresFirstMatch (1).** Uncheck FirstMatch and activate the real Reset criteria button. Require it checked again.
+- **DamagedSettingsUseDefaults (3).** Start with a lone opening brace, a history list with a null entry and a history item with NameMode 99 in separate tests. Each must show the load warning, two workers, filename mode zero and checked FirstMatch. Confirm opening did not rewrite the file.
+- **NewSearchAfterStopHasNoStaleRows (1).** Search 100 files containing old, immediately Stop and await Stopped. Search for new. Only new.cs remains and its preview reads new.
+- **RapidSelectionsKeepLastPreview (1).** Search needle in two CS files. One contains 524,288 x characters, LF and needle. The second contains needle final. Alternate selections five times, finishing on the second. After dispatcher processing require its filename, exact text and 1 / 1 hit indicator.
+- **ReselectAfterFileChange (2).** Clear selection after previewing a matching file. Delete the file or replace its contents with changed, then reselect. For deletion expect Preview unavailable, blank viewer and disabled editor. For replacement expect changed text and the no-longer-matches notice. Disable navigation in both cases.
+- **ResultsExceedUiChannelCapacity (1).** Search 2,100 distinct CS files containing ok with content blank. Wait for completion and automatic preview, then compare the exact multiset of all names with the input list.
+
 ### RealWindowSearchAndNavigation
 
-Implement this final test in `WindowTests.cs`, marked STA and NonParallelizable. Use a real WPF window. This is also the visual acceptance fixture.
+Use the same WindowTests fixture for this twelfth case. It is also the visual acceptance fixture.
 
-1. Create a fresh temporary folder with prefix `TextSearchV3Window-`. Create App in explicit-shutdown mode. Save the previous synchronization context and install a DispatcherSynchronizationContext for the app's dispatcher **before raising any async click**. Initialize application resources. Save temporary preferences with an empty editor path to `prefs.json` in that folder and instantiate MainWindow with this settings path. Do not run a second startup window.
+1. Create a fresh temporary folder with prefix `TextSearchV3Window-`. Use the shared App. Save the previous synchronization context and install a DispatcherSynchronizationContext for the app's dispatcher **before raising any async click**. Save temporary preferences with an empty editor path to `prefs.json` in that folder and instantiate MainWindow with this settings path. Do not run a second startup window.
 2. Set manual positioning, left and top −10000, width 1080, height 660, no taskbar entry and no activation. Show the window. Write Other.txt containing `exception` and MessageWindow.cs with the following lines, LF endings and one final LF. The line numbers in the left column are annotations. Omit them and the separating space when writing the fixture. Lines 2 and 9 are empty.
 
 ```text
@@ -631,11 +743,11 @@ Implement this final test in `WindowTests.cs`, marked STA and NonParallelizable.
 11 }
 ```
 
-3. Resolve named controls via FindName. Set Roots to the fixture path, Names to `*.cs` and ContentTerm to `exception`. Raise the Start button’s routed Click event. Pump the dispatcher to ApplicationIdle and sleep about 10 ms between checks. Allow at most 10 seconds for **both** Start and Next to be enabled. A plain blocking wait can deadlock UI continuations.
-4. Require exactly one Results row. HitInfo reads `1 / 2`, Viewer is read-only, its syntax definition is non-null and the caret is on line 7. Click Next twice, observing 10 then 7. Click Prev twice, observing 10 then 7. On failure include Notice text.
+3. Resolve named controls via FindName. Set Roots to the fixture path, Names to `*.cs` and ContentTerm to `exception`. Raise the Start button’s routed Click event. Pump the dispatcher to ApplicationIdle and sleep about 10 ms between checks. Allow at most 20 seconds for **both** Start and Next to be enabled. A plain blocking wait can deadlock UI continuations.
+4. Verify FirstMatch starts checked and exactly one Results row displays `1+`. HitInfo reads `1 / 2`, Viewer is read-only, its syntax definition is non-null and the caret is on line 7. Click Next twice, observing 10 then 7. Click Prev twice, observing 10 then 7. On failure include Notice text.
 5. Update the layout. If environment variable `TEXTSEARCH_TEST_IMAGE` is set, render the actual client content at its actual width and height to a 96-DPI Pbgra32 RenderTargetBitmap, then PNG-encode to that path. Expect a selected pale-blue row, left Location and Hits columns, right line 7 lightly shaded, embedded Exception in green and line 10’s lowercase exception in gold. Current filename MessageWindow.cs, hit indicator 1 / 2, status Completed. Do not compare elapsed time or the temporary directory name.
-6. After the optional image capture, mark the synthetic MessageWindow.cs Offline. Verify fresh inspection reports OnlineOnly. Raise the OpenEditor click from the previously local selection and require a notice and disabled editor. Clear content and search again. Wait for auto-preview to settle. The one matching row remains with an empty viewer, Online-only notice, disabled editor and Next, and `0 cloud skipped`. Restore the content query and search. Expect no rows and `1 cloud skipped`. Restore normal attributes in finally, rerun and require editor and navigation enabled and Notice collapsed. Use the same dispatcher wait with a timeout for every search.
-7. In finally close the window, shut down the application, restore the previous synchronization context and delete only this test's temporary data. Do not run external editor, Explorer or clipboard actions in this fixture.
+6. After the optional image capture, switch to Boolean and verify the checkbox disables. Return to Plain text, clear the re-enabled checkbox and rerun. Require 2 exact hits, working navigation and the unchecked value in saved history. Check it again. Then mark the synthetic MessageWindow.cs Offline. Verify fresh inspection reports OnlineOnly. Raise the OpenEditor click from the previously local selection and require a notice and disabled editor. Clear content and search again. Wait for auto-preview to settle. The one matching row remains with an empty viewer, Online-only notice, disabled editor and Next, and `0 cloud skipped`. Restore the content query and search. Expect no rows and `1 cloud skipped`. Restore normal attributes in finally, rerun and require editor and navigation enabled and Notice collapsed. Use the same dispatcher wait with a timeout for every search.
+7. Use the per-test cleanup described above. Do not run external editor, Explorer or clipboard actions in this fixture.
 
 ## 12. Build and package
 
@@ -673,7 +785,7 @@ After a successful publish, keep the entire self-contained output folder togethe
 
 ### README and dependency notice
 
-Write a user guide covering full extraction and startup, first search, mask examples, matching and scope, shortcuts, settings file location and plaintext retention, history clearing, worker and preview limits, always-on cloud protection, cloud skip counts, folder metadata traffic, unsupported formats, error handling, editor templates, test and publish commands and the file structure. Include `dotnet run --project Desktop/TextSearchV3.csproj -c Release` for development. Note that a managed computer can restrict unsigned programs even if they request no elevation.
+Write a user guide covering full extraction and startup, first search, first-match limits and exact counts, mask examples, matching and scope, shortcuts, settings file location and plaintext retention, history clearing, worker and preview limits, always-on cloud protection, cloud skip counts, folder metadata traffic, unsupported formats, error handling, editor templates, test and publish commands and the file structure. Include `dotnet run --project Desktop/TextSearchV3.csproj -c Release` for development. Note that a managed computer can restrict unsigned programs even if they request no elevation.
 
 Use the following third-party notice as the contents of `AvalonEdit-LICENSE.txt`. The attribution URL is part of the notice. The build does not need to visit it.
 
@@ -711,7 +823,7 @@ SOFTWARE.
 | The first content mode behaves like a wildcard | Content dropdown index 0 maps to enum 1. Filename index 0 maps to enum 0. Scope appears only at content index 3. |
 | Scans stall after hundreds of files | Start consumers while traversal runs. Keep the result timer running while awaiting workers. Pass the cancellation token to every blocking queue or gate operation. |
 | Whole-file AND misses a match split across lines | Store separate current-line and accumulated flags. Evaluate file acceptance after the final line. |
-| Search and preview disagree about a stable file | Use one shared scanner. Check CRLF split across buffers, 1-based columns, duplicate term handling, polarity, and the 50,000-position cap. |
+| Search and preview disagree about a stable file | First rule out a late binary marker by retrying in exact mode. Use one shared scanner. Check CRLF split across buffers, 1-based columns, duplicate term handling, polarity, and the 50,000-position cap. |
 | UI test crashes on a cross-thread access or times out | Run on STA, install the dispatcher synchronization context before clicks and pump messages until both the run and asynchronous preview complete. |
 | Editor launches at the wrong line | Read the caret at launch time, keep argument quotes and substitute the file path last. |
 | Runtime pack or license missing during packaging | Match includedFrameworks names and versions against the restored packageFolders. Publish for win-x64 before packaging. |
@@ -721,8 +833,8 @@ SOFTWARE.
 Use these checks after the automated suite. Record which checks were actually performed. Use disposable sample files and an isolated test profile when testing persistence.
 
 - [ ] The solution contains one WPF project, one NUnit project and one handwritten application C# file. Both XAML files compile. Titles, namespace, settings folder, assembly and ZIP consistently use `TextSearchV3`.
-- [ ] The 38 baseline cases pass with zero skipped. Compare the real-window capture to section 8. The preview and list stay usable at 1080 × 660 and at the default size. Drag the divider and check both minimum widths.
-- [ ] With fresh settings, the search starts with two workers, recursion on, filename `*`, plain text, both case switches off, no exclusions and no automatic search. The Scope selector appears only for Boolean content.
+- [ ] Discover 116 cases. Require zero failures. Report each host-dependent skip by test name and reason. Only claim a complete pass if all 116 pass. Compare the real-window capture to section 8. The preview and list stay usable at 1080 × 660 and at the default size. Drag the divider and check both minimum widths.
+- [ ] With fresh settings, the search starts with two workers, recursion and Stop after first match on, filename `*`, plain text, both case switches off, no exclusions and no automatic search. The Scope selector appears only for Boolean content.
 - [ ] Run the section 6 fixture. Try an invalid expression after a successful run and verify the prior results survive. Try a valid zero-result search and check the empty view.
 - [ ] Search enough small files to exceed both queues. While running, select rows rapidly, pause and cancel. Check that older preview tasks never replace the latest file, pending rows are retained, and a subsequent search starts normally.
 - [ ] Verify filter replacement versus favorite restoration, duplicate-name confirmation, Clear history, worker changes and reload. Confirm no source file contents are saved in the settings JSON.

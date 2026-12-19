@@ -6,12 +6,12 @@ using NUnit.Framework;
 
 namespace TextSearchV3.Tests;
 
-public sealed class SearchTests
+public sealed partial class SearchTests
 {
     private string root = null!;
     private string Write(string relative, string value, Encoding? encoding = null)
     {
-        var path = Path.Combine(root, relative);
+        var path = Path.GetFullPath(relative, root);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, value, encoding ?? new UTF8Encoding(false));
         return path;
@@ -23,12 +23,14 @@ public sealed class SearchTests
     [TearDown]
     public void Cleanup() => Directory.Delete(root, true);
 
-    private static async Task<Result[]> Search(Query q)
+    private static async Task<Result[]> Search(Query q, int workers = 2, int expectedErrors = 0)
     {
-        using var run = new SearchRun(q, 2);
+        using var run = new SearchRun(q, workers);
         var results = new ConcurrentBag<Result>();
-        await run.ExecuteAsync((result, _) => { results.Add(result); return ValueTask.CompletedTask; });
-        Assert.That(run.Errors, Is.Zero, string.Join("\n", run.Issues));
+        var task = run.ExecuteAsync((result, _) => { results.Add(result); return ValueTask.CompletedTask; });
+        try { await task.WaitAsync(TimeSpan.FromSeconds(60)); }
+        catch (TimeoutException) { run.Cancel(); await task.WaitAsync(TimeSpan.FromSeconds(5)); throw; }
+        Assert.That(run.Errors, Is.EqualTo(expectedErrors), string.Join("\n", run.Issues));
         return results.OrderBy(r => r.Name).ToArray();
     }
 
@@ -39,7 +41,7 @@ public sealed class SearchTests
         Write("sub/Test.cs", "exception");
         Write("Other.txt", "exception");
         Write("Old.cs.bak", "exception");
-        var query = new Query(root, "*.cs", "exception");
+        var query = new Query(root, "*.cs", "exception", StopAfterFirstMatch: false);
         Assert.That(await Search(query), Is.EqualTo(new[] { new Result(file, 3), new Result(Path.Combine(root, "sub", "Test.cs"), 1) }));
         Assert.That((await Search(query with { ContentMode = MatchMode.WholeWord })).Sum(r => r.Hits), Is.EqualTo(3));
         Assert.That((await Search(query with { ContentCase = true })).Sum(r => r.Hits), Is.EqualTo(2));
@@ -57,6 +59,91 @@ public sealed class SearchTests
         Assert.That((await Search(q)).Select(r => r.Name), Is.EqualTo(new[] { "abc.cs", "hello.xml" }));
         Assert.That((await Search(q with { Roots = $@"{root};{root}\a", Exclusions = "" })).Length, Is.EqualTo(5));
         Assert.That((await Search(q with { NameCase = true, Exclusions = "" })).Length, Is.EqualTo(4));
+    }
+
+    [TestCase(MatchMode.PlainText, "target")]
+    [TestCase(MatchMode.WholeWord, "target")]
+    [TestCase(MatchMode.Regex, @"tar\wet")]
+    public async Task FirstMatchAndFullPreview(MatchMode mode, string pattern)
+    {
+        var path = Write("a.cs", "target TARGET\ntarget");
+        Write("b.cs", "no matches");
+        Write("c.cs", "TARGET");
+        var query = new Query(root, "*.cs", pattern, ContentMode: mode);
+        var first = await Search(query);
+        Assert.That(first.Select(r => r.HitsDisplay), Is.EqualTo(new[] { "1+", "1+" }));
+        var full = await Search(query with { StopAfterFirstMatch = false });
+        Assert.That(full.Select(r => r.HitsDisplay), Is.EqualTo(new[] { "3", "1" }));
+        var preview = TextSearch.Load(path, new(pattern, mode, false), false, default);
+        Assert.That(preview.Hits, Has.Count.EqualTo(3));
+    }
+
+    [Test]
+    public async Task StopsBeforeLaterBinaryBlock()
+    {
+        var file = Write("late.cs", "match\n" + new string('a', 16384) + "\0");
+        var query = new Query(root, Content: "match");
+        Assert.That((await Search(query)).Single().HitsDisplay, Is.EqualTo("1+"));
+        Assert.That(await Search(query with { StopAfterFirstMatch = false }), Is.Empty);
+        Assert.That(TextSearch.Load(file, new("match", MatchMode.PlainText, false), false, default).Hits, Is.Empty);
+        Assert.That((await Search(new(root))).Single().HitsDisplay, Is.Empty);
+    }
+
+    [Test]
+    public async Task WorkerStateIsIsolatedBetweenFiles()
+    {
+        var first = Write("first.txt", "alpha\nalpha\nbeta");
+        var second = Write("second.txt", "beta");
+        var third = Write("third.txt", "alpha beta\nforbidden");
+        var query = new Query($"{first};{second};{third}", Content: "alpha AND beta NOT forbidden",
+            ContentMode: MatchMode.Boolean);
+        using var run = new SearchRun(query, 1);
+        var rows = new List<Result>();
+        await run.ExecuteAsync((r, _) => { rows.Add(r); return ValueTask.CompletedTask; });
+        Assert.That(run.Errors, Is.Zero);
+        Assert.That(rows, Is.EqualTo(new[] { new Result(first, 3) }));
+        var preview = TextSearch.Load(first, new("alpha AND beta", MatchMode.Boolean, false), true, default);
+        Assert.That(preview.Hits, Is.Empty);
+    }
+
+    [Test]
+    public async Task FolderSubstringAndExactExclusions()
+    {
+        foreach (string folder in new[] { "OneDrive - Company", "my ONE DRIVE", "One - Drive", "bin", "binary" })
+            Write(folder + "/src/file.cs", "x");
+        var q = new Query(root, "*.cs", Exclusions: "bin;*onedrive*;*one drive*;*one - drive*");
+        Assert.That((await Search(q)).Single().Path, Is.EqualTo(Path.Combine(root, "binary", "src", "file.cs")));
+        Assert.That(await Search(q with { Roots = Path.Combine(root, "OneDrive - Company", "src") }), Is.Empty);
+    }
+
+    [Test]
+    public void SimpleMasksMatchRegexSemantics()
+    {
+        foreach (bool sensitive in new[] { false, true })
+        foreach (string mask in new[] { "*", "**", "*.cs", "App*", "*test*", "APP.cs", "a*b*", "*.??", "*é*", "k*" })
+        {
+            var expression = new Expression(mask, MatchMode.Wildcards, sensitive);
+            var reference = Expression.Pattern(@"\A" + Expression.Glob(mask) + @"\z", sensitive);
+            foreach (string name in new[] { "APP.CS", "test.cs", "ab.cs", "AppTest", "a", "Café", "Kelvin", "App\n" })
+                Assert.That(expression.IsMatch(name), Is.EqualTo(reference.IsMatch(name)), $"{mask} / {name}");
+        }
+    }
+
+    [Test]
+    public void FirstMatchPreferencesAndLegacyQueries()
+    {
+        var path = Path.Combine(root, "settings.json");
+        File.WriteAllText(path, """{"History":[{"Roots":"test"}],"Favorites":{"old":{"Names":"*.cs"}}}""");
+        var prefs = Preferences.Load(path);
+        Assert.That(prefs.History.Single().StopAfterFirstMatch, Is.True);
+        Assert.That(prefs.Favorites["old"].StopAfterFirstMatch, Is.True);
+        var exact = prefs.History.Single() with { StopAfterFirstMatch = false };
+        prefs.Remember(exact);
+        prefs.Favorites["exact"] = exact;
+        prefs.Save(path);
+        prefs = Preferences.Load(path);
+        Assert.That(prefs.History.Select(q => q.StopAfterFirstMatch), Is.EqualTo(new[] { false, true }));
+        Assert.That(prefs.Favorites["exact"], Is.EqualTo(exact));
     }
 
     [TestCase("!*.txt", "code.cs", true)]
@@ -175,7 +262,7 @@ public sealed class SearchTests
     public async Task LineBoundariesAndLongLinesMatchThePreview()
     {
         var path = Write("lines.cs", new string('a', 8191) + "\r\nhere\n" + new string('a', 24576) + "here\rhere");
-        var results = await Search(new(root, Content: "here"));
+        var results = await Search(new(root, Content: "here", StopAfterFirstMatch: false));
         Assert.That(results.Single().Hits, Is.EqualTo(3));
         var preview = TextSearch.Load(path, new("here", MatchMode.PlainText, false), false, default);
         Assert.That(preview.Hits, Is.EqualTo(new Hit[] { new(2, 1, 4), new(3, 24577, 4), new(4, 1, 4) }));
@@ -185,7 +272,7 @@ public sealed class SearchTests
     public async Task CountAllMatchesWhenNavigationIsLimited()
     {
         var path = Write("many.txt", new string('a', TextSearch.HitLimit + 3));
-        Assert.That((await Search(new(root, Content: "a"))).Single().Hits, Is.EqualTo(TextSearch.HitLimit + 3));
+        Assert.That((await Search(new(root, Content: "a", StopAfterFirstMatch: false))).Single().Hits, Is.EqualTo(TextSearch.HitLimit + 3));
         var preview = TextSearch.Load(path, new("a", MatchMode.PlainText, false), false, default);
         Assert.That(preview.Notice, Is.Not.Empty);
         Assert.That(preview.Hits.Count, Is.EqualTo(TextSearch.HitLimit));

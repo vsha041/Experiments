@@ -17,6 +17,12 @@ Extract the **entire** Windows x64 ZIP to a folder where you can run application
 
 ## Search rules
 
+**Stop after first match** starts checked. For Plain text, Whole word and Regex, each worker stops reading a file after the first matching line and moves to the next file. `1+` means at least one hit. Clear the checkbox to count every hit. Boolean searches always count fully, and filename-only searches leave Hits blank. Selecting a file still scans its full preview within the preview limits.
+
+The scanner checks each decoded block for binary data before matching its lines. An early result can miss binary data or errors in a later block. Clear the checkbox if you need the whole file checked. History and favorites remember the checkbox. Reset criteria and older saved searches default to checked.
+
+In **Exclude folders**, `bin` skips the entire folder named bin but keeps binary. To skip paths containing common OneDrive spellings, use `*onedrive*;*one drive*;*one - drive*`. Combine these with other masks using semicolons. This is a case-insensitive path filter. Synced folders with unrelated names still receive the normal cloud checks.
+
 | Field | Examples and behavior |
 | --- | --- |
 | Wildcard filename | `*.cs;*.xaml;!*.g.cs;!*.Designer.cs`. Each mask matches a full leaf name. `*` matches zero or more characters, `?` matches one. Prefix each excluded mask with `!` or `NOT:`. Use `*` for all files, including extensionless files. |

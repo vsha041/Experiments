@@ -1,11 +1,13 @@
 using System.Collections.Concurrent;
+using System.IO.Enumeration;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 
 namespace TextSearchV2;
 
-public record Result(string Path, long? Hits)
+public record Result(string Path, long? Hits, bool FirstOnly = false)
 {
+    public string HitsDisplay => FirstOnly ? "1+" : Hits?.ToString("N0") ?? "";
     public string Name => System.IO.Path.GetFileName(Path);
     public string Folder => System.IO.Path.GetDirectoryName(Path)!;
 }
@@ -32,6 +34,8 @@ public sealed class SearchRun : IDisposable
     public Query Query { get; }
     public Expression? Content { get; }
     public bool SameLine => Query.ContentMode == MatchMode.Boolean && Query.SameLine;
+    public bool FirstOnly => Content is not null && Query.StopAfterFirstMatch &&
+        Query.ContentMode is MatchMode.PlainText or MatchMode.WholeWord or MatchMode.Regex;
     public bool Paused => !gate.IsSet;
     public bool Cancelled => stop.IsCancellationRequested;
 
@@ -71,10 +75,12 @@ public sealed class SearchRun : IDisposable
         var queue = Channel.CreateBounded<string>(new BoundedChannelOptions(512) { SingleWriter = true });
         async Task Produce()
         {
+            var nameFlags = names is null ? null : new bool[names.Count];
             try
             {
                 var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var pending = new Stack<string>(roots.Reverse());
+                var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
                 while (pending.TryPop(out var dir))
                 {
                     gate.Wait(token);
@@ -83,8 +89,9 @@ public sealed class SearchRun : IDisposable
                     {
                         if (!Directory.Exists(dir))
                         {
-                            if (File.Exists(dir)) await QueueFile(dir);
-                            else throw new DirectoryNotFoundException("Folder unavailable.");
+                            if (!File.Exists(dir)) throw new DirectoryNotFoundException("Folder unavailable.");
+                            if (MatchesName(Path.GetFileName(dir.AsSpan())))
+                                await queue.Writer.WriteAsync(dir, token);
                             continue;
                         }
                         if (FileAccessPolicy.Inspect(dir) == FileAvailability.Link)
@@ -93,17 +100,15 @@ public sealed class SearchRun : IDisposable
                             continue;
                         }
                         if (folders.Any(mask => mask.IsMatch(dir))) { Interlocked.Increment(ref excluded); continue; }
-                        foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                        var entries = new FileSystemEnumerable<(string Path, bool Directory)>(dir,
+                            static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.IsDirectory), options)
                         {
-                            gate.Wait(token);
-                            try
-                            {
-                                var attributes = item.Attributes;
-                                if ((attributes & FileAttributes.Directory) == 0)
-                                    await QueueFile(item.FullName);
-                                else if (Query.Recursive) pending.Push(item.FullName);
-                            }
-                            catch (Exception ex) when (Skippable(ex)) { Report(item.FullName, ex); }
+                            ShouldIncludePredicate = Include
+                        };
+                        foreach (var item in entries)
+                        {
+                            if (item.Directory) pending.Push(item.Path);
+                            else await queue.Writer.WriteAsync(item.Path, token);
                         }
                     }
                     catch (Exception ex) when (Skippable(ex)) { Report(dir, ex); }
@@ -111,23 +116,31 @@ public sealed class SearchRun : IDisposable
             }
             finally { queue.Writer.TryComplete(); }
 
-            async ValueTask QueueFile(string path)
+            bool Include(ref FileSystemEntry entry)
+            {
+                gate.Wait(token);
+                if (entry.IsDirectory) return Query.Recursive;
+                try { return MatchesName(entry.FileName); }
+                catch (RegexMatchTimeoutException ex) { Report(entry.ToFullPath(), ex); return false; }
+            }
+
+            bool MatchesName(ReadOnlySpan<char> name)
             {
                 Interlocked.Increment(ref checkedFiles);
-                if (names is null || names.IsMatch(Path.GetFileName(path)))
-                    await queue.Writer.WriteAsync(path, token);
+                return names is null || names.IsMatch(name, nameFlags);
             }
         }
 
         async Task Consume()
         {
+            var buffers = Content is null ? null : new TextSearch.Buffers(Content.Count);
             await foreach (var path in queue.Reader.ReadAllAsync(token))
             {
                 gate.Wait(token);
                 Scan? scan = null;
                 if (Content is not null)
                 {
-                    try { scan = TextSearch.File(path, Content, SameLine, gate, token); }
+                    try { scan = TextSearch.File(path, Content, SameLine, gate, token, buffers!, FirstOnly); }
                     catch (Exception ex) when (Skippable(ex)) { Report(path, ex); continue; }
                     if (scan.Availability == FileAvailability.OnlineOnly)
                     {
@@ -144,7 +157,7 @@ public sealed class SearchRun : IDisposable
                     if (!scan.Matches) continue;
                 }
                 gate.Wait(token);
-                await emit(new Result(path, scan?.Count), token);
+                await emit(new Result(path, scan?.Count, FirstOnly), token);
                 Interlocked.Increment(ref found);
             }
         }

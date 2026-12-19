@@ -61,7 +61,7 @@ public partial class MainWindow : Window
     private Query ReadCriteria() => new(Roots.Text, Names.Text, ContentTerm.Text, Exclusions.Text,
         (MatchMode)NameMode.SelectedIndex, (MatchMode)(ContentMode.SelectedIndex + 1),
         NameCase.IsChecked == true, ContentCase.IsChecked == true,
-        Recursive.IsChecked == true, Scope.SelectedIndex == 1);
+        Recursive.IsChecked == true, Scope.SelectedIndex == 1, FirstMatch.IsChecked == true);
 
     private void Apply(Query q)
     {
@@ -75,11 +75,13 @@ public partial class MainWindow : Window
         ContentCase.IsChecked = q.ContentCase;
         Recursive.IsChecked = q.Recursive;
         Scope.SelectedIndex = q.SameLine ? 1 : 0;
+        FirstMatch.IsChecked = q.StopAfterFirstMatch;
     }
 
     private void ModeChanged(object sender, SelectionChangedEventArgs e)
     {
         if (Scope != null) Scope.Visibility = ContentMode.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+        if (FirstMatch != null) FirstMatch.IsEnabled = ContentMode.SelectedIndex != 3;
     }
 
     private void UpdateWorkers() => WorkerInfo.Text = prefs.Workers == 1 ? "1 worker" : $"{prefs.Workers} workers";

@@ -180,7 +180,8 @@ public partial class MainWindow
             $"Cloud files skipped during content search: {run.CloudSkipped:N0}\n" +
             "Online-only files can match by name. Content search, preview and editor launch require local data. " +
             "Listing synced folders can retrieve names and metadata. Junctions and symbolic links are skipped. " +
-            "Binary or unsupported content is skipped only when searching text.\n\nErrors (first 100)\n" +
+              (run.FirstOnly ? "First match per file (1+). Later binary data may go undetected." :
+                  "Binary or unsupported content is skipped only when searching text.") + "\n\nErrors (first 100)\n" +
             (run.Errors == 0 ? "None" : string.Join("\n", run.Issues)));
     }
 
@@ -191,12 +192,14 @@ public partial class MainWindow
 
         CONTAINING TEXT
         Leave blank for filename-only searches. Plain text matches substrings, Whole word uses word boundaries, and .NET regex runs on each line.
+        Stop after first match shows 1+ per file and can miss later binary data. Uncheck for exact counts. Boolean searches and previews always scan fully.
         Boolean example    ("invalid operation" OR exception) AND NOT debug
         Operators are uppercase. Adjacent terms imply AND. Whole file permits terms on different lines. Same line requires the complete expression on a line. Negative-only matches may have zero hits.
 
         LOCATIONS AND EXCLUSIONS
         Separate search roots and excluded folder patterns with semicolons.
         .git;bin;obj;build*    Skip matching folders at any level, case-insensitively.
+        *onedrive*;*one drive*;*one - drive*    Skip folder paths containing these names.
         Saved filters store the exclusion field. Favorites store all criteria.
 
         CLOUD FILES

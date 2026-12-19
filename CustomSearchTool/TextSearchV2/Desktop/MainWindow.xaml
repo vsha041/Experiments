@@ -41,28 +41,30 @@
   <Border DockPanel.Dock="Top" Padding="18,10,18,11" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
    <Grid>
     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="145"/></Grid.ColumnDefinitions>
-    <Grid x:Name="Criteria">
+    <Grid x:Name="Criteria" KeyboardNavigation.TabNavigation="Local">
      <Grid.ColumnDefinitions><ColumnDefinition Width="115"/><ColumnDefinition/><ColumnDefinition Width="146"/><ColumnDefinition Width="118"/><ColumnDefinition Width="121"/></Grid.ColumnDefinitions>
      <Grid.RowDefinitions><RowDefinition Height="36"/><RowDefinition Height="36"/><RowDefinition Height="36"/><RowDefinition Height="36"/></Grid.RowDefinitions>
      <TextBlock Style="{StaticResource Field}" Text="File name"/>
-     <TextBox Grid.Column="1" Name="Names" VerticalAlignment="Center" Text="*" ToolTip="Example: *.cs;*.xaml;!*.g.cs"/>
-     <ComboBox Grid.Column="2" Name="NameMode" VerticalAlignment="Center" Margin="8,0,0,0"/>
-     <CheckBox Grid.Column="3" Margin="11,0,0,0" Name="NameCase" Content="Match case"/>
+     <TextBox TabIndex="0" Grid.Column="1" Name="Names" VerticalAlignment="Center" Text="*" ToolTip="Example: *.cs;*.xaml;!*.g.cs"/>
+     <ComboBox TabIndex="4" Grid.Column="2" Name="NameMode" VerticalAlignment="Center" Margin="8,0,0,0"/>
+     <CheckBox TabIndex="8" Grid.Column="3" Margin="11,0,0,0" Name="NameCase" Content="Match case"/>
+     <Button TabIndex="12" Grid.Column="4" HorizontalAlignment="Left" Margin="4,0,0,0" Style="{StaticResource Flat}" Foreground="{StaticResource Accent}" Click="ResetClick" Content="Reset criteria"/>
      <TextBlock Grid.Row="1" Style="{StaticResource Field}" Text="Containing text"/>
-     <TextBox Grid.Row="1" Grid.Column="1" Name="ContentTerm" VerticalAlignment="Center" ToolTip="Leave blank for a filename-only search"/>
-     <ComboBox Grid.Row="1" Grid.Column="2" Name="ContentMode" VerticalAlignment="Center" Margin="8,0,0,0" SelectionChanged="ModeChanged"/>
-     <CheckBox Grid.Row="1" Grid.Column="3" Name="ContentCase" Content="Match case" Margin="11,0,0,0"/>
-     <ComboBox Grid.Row="1" Grid.Column="4" Name="Scope" VerticalAlignment="Center" SelectedIndex="0" ToolTip="Boolean scope">
+     <TextBox TabIndex="1" Grid.Row="1" Grid.Column="1" Name="ContentTerm" VerticalAlignment="Center" ToolTip="Leave blank for a filename-only search"/>
+     <ComboBox TabIndex="5" Grid.Row="1" Grid.Column="2" Name="ContentMode" VerticalAlignment="Center" Margin="8,0,0,0" SelectionChanged="ModeChanged"/>
+     <CheckBox TabIndex="9" Grid.Row="1" Grid.Column="3" Name="ContentCase" Content="Match case" Margin="11,0,0,0"/>
+     <ComboBox TabIndex="13" Grid.Row="1" Grid.Column="4" Name="Scope" VerticalAlignment="Center" SelectedIndex="0" ToolTip="Boolean scope">
       <ComboBoxItem>Whole file</ComboBoxItem><ComboBoxItem>Same line</ComboBoxItem>
      </ComboBox>
      <TextBlock Grid.Row="2" Style="{StaticResource Field}" Text="Look in"/>
-     <TextBox Grid.Row="2" Grid.Column="1" Name="Roots" VerticalAlignment="Center" ToolTip="Separate folders with semicolons"/>
-     <Button Grid.Row="2" Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Click="BrowseClick" Content="Browse folders…"/>
-     <CheckBox Grid.Row="2" Grid.Column="3" Grid.ColumnSpan="2" Name="Recursive" Margin="11,0,0,0" Content="Include subfolders" IsChecked="True"/>
+     <TextBox TabIndex="2" Grid.Row="2" Grid.Column="1" Name="Roots" VerticalAlignment="Center" ToolTip="Separate folders with semicolons"/>
+     <Button TabIndex="6" Grid.Row="2" Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Click="BrowseClick" Content="Browse folders…"/>
+     <CheckBox TabIndex="10" Grid.Row="2" Grid.Column="3" Grid.ColumnSpan="2" Name="Recursive" Margin="11,0,0,0" Content="Include subfolders" IsChecked="True"/>
      <TextBlock Grid.Row="3" Style="{StaticResource Field}" Text="Exclude folders"/>
-     <TextBox Grid.Row="3" Grid.Column="1" Name="Exclusions" VerticalAlignment="Center" ToolTip="Folder names or paths, separated by semicolons. Example: .git;bin;obj;build*"/>
-     <Button Grid.Row="3" Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Click="FiltersClick" Content="Saved filters ▾"/>
-     <Button Grid.Row="3" Grid.Column="3" Grid.ColumnSpan="2" HorizontalAlignment="Left" Margin="4,0,0,0" Style="{StaticResource Flat}" Foreground="{StaticResource Accent}" Click="ResetClick" Content="Reset criteria"/>
+     <TextBox TabIndex="3" Grid.Row="3" Grid.Column="1" Name="Exclusions" VerticalAlignment="Center" ToolTip="Folder names or paths, separated by semicolons. Example: .git;bin;obj;build*"/>
+     <Button TabIndex="7" Grid.Row="3" Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Click="FiltersClick" Content="Saved filters ▾"/>
+     <CheckBox TabIndex="11" Grid.Row="3" Grid.Column="3" Grid.ColumnSpan="2" Name="FirstMatch" Margin="11,0,0,0" Content="Stop after first match" IsChecked="True"
+               ToolTip="Show 1+ per matching file. Later binary data may go undetected. Boolean searches and previews always scan fully."/>
     </Grid>
     <StackPanel Grid.Column="1" Margin="16,3,0,0">
      <Button Name="Start" Style="{StaticResource Primary}" Click="StartClick" Height="35" ToolTip="Start search (Enter or F5)">
@@ -101,7 +103,7 @@
       <DataGrid.Columns>
        <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="2*" MinWidth="90" ElementStyle="{StaticResource CellText}"/>
        <DataGridTextColumn Header="Location" Binding="{Binding Folder}" Width="3*" MinWidth="95" ElementStyle="{StaticResource CellText}"/>
-       <DataGridTextColumn Header="Hits" Binding="{Binding Hits, StringFormat=N0}" Width="68"/>
+       <DataGridTextColumn Header="Hits" Binding="{Binding HitsDisplay}" SortMemberPath="Hits" Width="68"/>
       </DataGrid.Columns>
      </DataGrid>
      <StackPanel Name="EmptyResults" IsHitTestVisible="False" VerticalAlignment="Center" HorizontalAlignment="Center">

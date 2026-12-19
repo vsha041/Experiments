@@ -129,14 +129,27 @@ public static class TextSearch
         return null;
     }
 
+    // One buffer set per worker, never shared between concurrent reads.
+    internal sealed class Buffers(int terms)
+    {
+        public readonly char[] Block = new char[8192];
+        public readonly bool[] Flags = new bool[terms];
+        public readonly bool[] Seen = new bool[terms];
+        public ArrayBufferWriter<char>? Partial;
+    }
+
     public static Scan File(string path, Expression expr, bool sameLine,
-        ManualResetEventSlim gate, CancellationToken token)
+        ManualResetEventSlim gate, CancellationToken token) =>
+        File(path, expr, sameLine, gate, token, new Buffers(expr.Count), false);
+
+    internal static Scan File(string path, Expression expr, bool sameLine,
+        ManualResetEventSlim gate, CancellationToken token, Buffers buffers, bool firstOnly)
     {
         token.ThrowIfCancellationRequested();
         using var stream = OpenLocal(path, out var state);
         if (stream is null) return new(false, 0, Availability: state);
         using var reader = new StreamReader(stream, Encoding.UTF8, true, 4096);
-        return Read(reader, expr, sameLine, null, gate, token);
+        return Read(reader, expr, sameLine, null, gate, token, buffers, firstOnly);
     }
 
     public static Preview Load(string path, Expression? expr, bool sameLine, CancellationToken token)
@@ -150,7 +163,7 @@ public static class TextSearch
         token.ThrowIfCancellationRequested();
         var hits = new List<Hit>();
         using var source = new StringReader(text);
-        var result = Read(source, expr, sameLine, hits, null, token);
+        var result = Read(source, expr, sameLine, hits, null, token, new Buffers(expr?.Count ?? 0), false);
         if (result.Binary) return new("", [], "Binary or unsupported encoding. No text preview.");
         if (!result.Matches) return new(text, [], "This file no longer matches the search.");
         hits.Sort((a, b) => a.Line == b.Line ? a.Column.CompareTo(b.Column) : a.Line.CompareTo(b.Line));
@@ -158,69 +171,82 @@ public static class TextSearch
     }
 
     private static Scan Read(TextReader reader, Expression? expr, bool sameLine, List<Hit>? hits,
-        ManualResetEventSlim? gate, CancellationToken token)
+        ManualResetEventSlim? gate, CancellationToken token, Buffers buffers, bool firstOnly)
     {
-        bool[] flags = new bool[expr?.Count ?? 0], seen = new bool[flags.Length];
+        var flags = buffers.Flags;
+        var seen = buffers.Seen;
+        Array.Clear(seen);
         bool anyLine = false;
         long count = 0;
         int lineNo = 0;
-        // Bound memory on newline-free inputs and check binary content before building long strings.
-        const int blockSize = 8192;
         const int maxLineChars = 16 * 1024 * 1024;
-        var buffer = ArrayPool<char>.Shared.Rent(blockSize);
-        StringBuilder? partial = null;
+        var buffer = buffers.Block;
+        // Keep small scratch space across files, but release unusually long lines.
+        if (buffers.Partial is { Capacity: > 65536 }) buffers.Partial = null;
+        var partial = buffers.Partial;
+        partial?.ResetWrittenCount();
         bool previousCr = false;
-        try
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
         {
-            int read;
-            while ((read = reader.Read(buffer, 0, blockSize)) > 0)
+            token.ThrowIfCancellationRequested();
+            gate?.Wait(token);
+            var block = buffer.AsSpan(0, read);
+            if (block.IndexOfAnyInRange('\0', '\b') >= 0 || block.Contains('\uFFFD'))
+                return new(false, 0, true);
+            if (expr is null) continue;
+            if (previousCr && block[0] == '\n') block = block[1..];
+            previousCr = buffer[read - 1] == '\r';
+            while (!block.IsEmpty)
             {
-                token.ThrowIfCancellationRequested();
-                gate?.Wait(token);
-                var block = buffer.AsSpan(0, read);
-                if (block.IndexOfAnyInRange('\0', '\b') >= 0 || block.Contains('\uFFFD'))
-                    return new(false, 0, true);
-                if (expr is null) continue;
-                if (previousCr && block[0] == '\n') block = block[1..];
-                previousCr = buffer[read - 1] == '\r';
-                while (!block.IsEmpty)
+                int end = block.IndexOfAny('\r', '\n');
+                int length = end < 0 ? block.Length : end;
+                if ((partial?.WrittenCount ?? 0) + length > maxLineChars)
+                    throw new IOException("A text line exceeded the 16 million character limit.");
+
+                // Complete lines are views into the worker buffer. Copy only split lines.
+                ReadOnlySpan<char> line = block[..length];
+                if (end < 0 || partial is { WrittenCount: > 0 })
                 {
-                    int end = block.IndexOfAny('\r', '\n');
-                    int length = end < 0 ? block.Length : end;
-                    if ((partial?.Length ?? 0) + length > maxLineChars)
-                        throw new IOException("A text line exceeded the 16 million character limit.");
-                    if (end < 0)
-                    {
-                        (partial ??= new StringBuilder()).Append(block);
-                        break;
-                    }
-                    Process(partial == null ? block[..end].ToString() : partial.Append(block[..end]).ToString());
-                    partial = null;
-                    bool crlf = block[end] == '\r' && end + 1 < block.Length && block[end + 1] == '\n';
-                    block = block[(end + (crlf ? 2 : 1))..];
+                    partial ??= buffers.Partial = new ArrayBufferWriter<char>(buffer.Length);
+                    partial.Write(line);
+                    if (end < 0) break;
+                    line = partial.WrittenSpan;
                 }
+                if (Process(line)) return new(true, 1);
+                partial?.ResetWrittenCount();
+                bool crlf = block[end] == '\r' && end + 1 < block.Length && block[end + 1] == '\n';
+                block = block[(end + (crlf ? 2 : 1))..];
             }
-            if (partial is not null) Process(partial.ToString());
         }
-        finally { ArrayPool<char>.Shared.Return(buffer); }
+        if (partial is { WrittenCount: > 0 } && Process(partial.WrittenSpan)) return new(true, 1);
         return new(expr is null || (sameLine ? anyLine : expr.Accepts(seen)), count);
 
-        void Process(string line)
+        bool Process(ReadOnlySpan<char> line)
         {
             token.ThrowIfCancellationRequested();
             gate?.Wait(token);
             lineNo++;
-            expr!.Check(line, flags);
+            if (firstOnly) return expr!.IsMatch(line);
+
+            int savedHits = hits?.Count ?? 0;
+            long lineCount = expr!.Collect(line, lineNo, flags, hits, token);
             if (sameLine)
             {
-                if (!expr.Accepts(flags)) return;
+                if (!expr.Accepts(flags))
+                {
+                    // Only accepted lines contribute to the Boolean preview.
+                    if (hits is not null) hits.RemoveRange(savedHits, hits.Count - savedHits);
+                    return false;
+                }
                 anyLine = true;
             }
             else
             {
                 for (int i = 0; i < flags.Length; i++) seen[i] |= flags[i];
             }
-            count += expr.Collect(line, lineNo, flags, hits, token);
+            count += lineCount;
+            return false;
         }
     }
 }
