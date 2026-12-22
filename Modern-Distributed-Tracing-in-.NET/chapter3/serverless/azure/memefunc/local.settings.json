@@ -1,0 +1,9 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
+    "AzureWebJobsStorage": "",
+    "APPLICATIONINSIGHTS_CONNECTION_STRING": "",
+    "OTEL_SERVICE_NAME": "memefunc"
+  }
+}
